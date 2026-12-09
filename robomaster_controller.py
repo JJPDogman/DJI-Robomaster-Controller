@@ -1,0 +1,883 @@
+#!/usr/bin/env python3
+"""
+RoboMaster EP Controller
+========================
+Wireless Xbox-controller driving + arm/gripper control, live camera feed,
+live telemetry, and a GUI for mapping controller buttons to hobby servos
+plugged into the robot's PWM ports.
+
+Install:   pip install robomaster opencv-python pillow pygame
+Run:       python robomaster_controller.py
+
+Default controls
+----------------
+Left stick        drive / strafe
+Right stick X     rotate
+Right stick Y     arm up / down
+RT / LT           arm extend / retract
+A (hold)          gripper open
+B (hold)          gripper close
+X                 recenter arm
+Y                 toggle slow (precision) mode
+Start             toggle EMERGENCY STOP
+Everything else (LB, RB, LS, RS, Back, D-pad) can be mapped to servos in the GUI.
+"""
+
+import json
+import os
+import platform
+import queue
+import sys
+import threading
+import time
+from dataclasses import dataclass, asdict
+
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+import cv2
+from PIL import Image, ImageTk
+
+os.environ.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")  # work when window unfocused
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+import pygame
+
+try:
+    from robomaster import robot, camera as rm_camera
+    SDK_ERROR = None
+except Exception as exc:  # GUI still opens so you can test the controller
+    robot = None
+    rm_camera = None
+    SDK_ERROR = repr(exc)
+
+# When bundled into an exe, keep the settings file next to the exe (portable),
+# not in the temporary folder PyInstaller unpacks to.
+if getattr(sys, "frozen", False):
+    _APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    _APP_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(_APP_DIR, "robomaster_config.json")
+
+RESERVED_BUTTONS = {"A", "B", "X", "Y", "Start"}
+BINDABLE_BUTTONS = ["LB", "RB", "LS", "RS", "Back", "DPad Up", "DPad Down", "DPad Left", "DPad Right"]
+SERVO_MODES = ["Toggle A/B", "Hold -> B (release -> A)", "Sweep toward B (hold)", "Sweep toward A (hold)"]
+RESOLUTIONS = ["360p", "540p", "720p"]
+
+DEFAULT_CFG = {
+    "conn_type": "ap",          # ap = PC joined to robot's own wifi, sta = both on a router, rndis = USB
+    "sn": "",                   # only needed for sta mode with several robots
+    "resolution": "360p",
+    "max_speed": 1.0,           # m/s
+    "max_rot": 120.0,           # deg/s
+    "slow_factor": 0.35,
+    "arm_speed": 60.0,          # mm/s
+    "grip_power": 50,           # 1-100
+    "bindings": [
+        {"name": "Servo 1 up", "port": 1, "button": "RB", "mode": SERVO_MODES[2],
+         "angle_a": 0, "angle_b": 180, "speed": 90, "min_us": 500, "max_us": 2500},
+        {"name": "Servo 1 down", "port": 1, "button": "LB", "mode": SERVO_MODES[3],
+         "angle_a": 0, "angle_b": 180, "speed": 90, "min_us": 500, "max_us": 2500},
+    ],
+}
+
+
+def load_config():
+    cfg = json.loads(json.dumps(DEFAULT_CFG))
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    except Exception:
+        pass
+    return cfg
+
+
+def deadzone(v, d=0.12):
+    if abs(v) < d:
+        return 0.0
+    return (abs(v) - d) / (1 - d) * (1 if v > 0 else -1)
+
+
+# --------------------------------------------------------------------------- #
+# Gamepad
+# --------------------------------------------------------------------------- #
+if platform.system() == "Linux":
+    BTN_MAP = {"A": 0, "B": 1, "X": 2, "Y": 3, "LB": 4, "RB": 5, "Back": 6, "Start": 7, "LS": 9, "RS": 10}
+    AXIS_MAP = {"LX": 0, "LY": 1, "LT": 2, "RX": 3, "RY": 4, "RT": 5}
+else:  # Windows / XInput via SDL2
+    BTN_MAP = {"A": 0, "B": 1, "X": 2, "Y": 3, "LB": 4, "RB": 5, "Back": 6, "Start": 7, "LS": 8, "RS": 9}
+    AXIS_MAP = {"LX": 0, "LY": 1, "RX": 2, "RY": 3, "LT": 4, "RT": 5}
+
+
+class Gamepad:
+    def __init__(self):
+        pygame.display.init()
+        pygame.joystick.init()
+        self.js = None
+        self.name = "No controller"
+        self.axes = {k: 0.0 for k in AXIS_MAP}
+        self.buttons = set()
+        self._trig_seen = {"LT": False, "RT": False}
+        if pygame.joystick.get_count() > 0:
+            self._open(0)
+
+    def _open(self, index):
+        try:
+            self.js = pygame.joystick.Joystick(index)
+            self.name = self.js.get_name()
+            self._trig_seen = {"LT": False, "RT": False}
+        except Exception:
+            self.js = None
+            self.name = "No controller"
+
+    def poll(self):
+        for e in pygame.event.get():
+            if e.type == pygame.JOYDEVICEADDED and self.js is None:
+                self._open(e.device_index)
+            elif e.type == pygame.JOYDEVICEREMOVED and self.js is not None:
+                try:
+                    if e.instance_id == self.js.get_instance_id():
+                        self.js = None
+                        self.name = "No controller"
+                except Exception:
+                    self.js = None
+                    self.name = "No controller"
+        if self.js is None:
+            self.axes = {k: 0.0 for k in AXIS_MAP}
+            self.buttons = set()
+            return
+        js = self.js
+        n_ax = js.get_numaxes()
+        for name, idx in AXIS_MAP.items():
+            v = js.get_axis(idx) if idx < n_ax else 0.0
+            if name in ("LT", "RT"):
+                if v < -0.9:
+                    self._trig_seen[name] = True
+                v = max(0.0, min(1.0, (v + 1) / 2)) if self._trig_seen[name] else 0.0
+            self.axes[name] = v
+        n_btn = js.get_numbuttons()
+        pressed = {n for n, i in BTN_MAP.items() if i < n_btn and js.get_button(i)}
+        if js.get_numhats() > 0:
+            hx, hy = js.get_hat(0)
+            if hy == 1:
+                pressed.add("DPad Up")
+            if hy == -1:
+                pressed.add("DPad Down")
+            if hx == -1:
+                pressed.add("DPad Left")
+            if hx == 1:
+                pressed.add("DPad Right")
+        self.buttons = pressed
+
+
+# --------------------------------------------------------------------------- #
+# Servo (PWM port) manager
+# --------------------------------------------------------------------------- #
+class ServoManager:
+    PWM_FREQ = 50  # Hz, standard hobby servo
+
+    def __init__(self, app):
+        self.app = app
+        self.angle = {}
+        self.toggled = {}
+        self.freq_ready = set()
+
+    @property
+    def bindings(self):
+        return self.app.cfg["bindings"]
+
+    def reset_state(self):
+        self.toggled.clear()
+
+    def get_angle(self, port):
+        if port not in self.angle:
+            first = next((b for b in self.bindings if b["port"] == port), None)
+            self.angle[port] = float(first["angle_a"]) if first else 90.0
+        return self.angle[port]
+
+    def on_connect(self):
+        self.freq_ready.clear()
+        for port in sorted({b["port"] for b in self.bindings}):
+            first = next(b for b in self.bindings if b["port"] == port)
+            self.angle.pop(port, None)
+            self.set_angle(port, float(first["angle_a"]), first)
+
+    def set_angle(self, port, angle, b):
+        angle = max(0.0, min(180.0, angle))
+        self.angle[port] = angle
+        self.output(port, angle, b["min_us"], b["max_us"])
+
+    def output(self, port, angle, min_us, max_us):
+        ep = self.app.ep
+        if ep is None or not self.app.connected:
+            return
+        try:
+            if port not in self.freq_ready:
+                ep.chassis.set_pwm_freq(**{f"pwm{port}": self.PWM_FREQ})
+                self.freq_ready.add(port)
+            pulse = min_us + (angle / 180.0) * (max_us - min_us)
+            duty = round(pulse / (1_000_000 / self.PWM_FREQ) * 100.0, 2)
+            ep.chassis.set_pwm_value(**{f"pwm{port}": duty})
+        except Exception as e:
+            self.app.log_rate("pwm", f"PWM error (port {port}): {e!r}")
+
+    def press(self, button):
+        for i, b in enumerate(self.bindings):
+            if b["button"] != button:
+                continue
+            if b["mode"] == SERVO_MODES[0]:
+                self.toggled[i] = not self.toggled.get(i, False)
+                self.set_angle(b["port"], b["angle_b"] if self.toggled[i] else b["angle_a"], b)
+            elif b["mode"] == SERVO_MODES[1]:
+                self.set_angle(b["port"], b["angle_b"], b)
+
+    def release(self, button):
+        for b in self.bindings:
+            if b["button"] == button and b["mode"] == SERVO_MODES[1]:
+                self.set_angle(b["port"], b["angle_a"], b)
+
+    def tick(self, dt, held):
+        for b in self.bindings:
+            if b["button"] not in held:
+                continue
+            lo, hi = sorted((float(b["angle_a"]), float(b["angle_b"])))
+            cur = self.get_angle(b["port"])
+            if b["mode"] == SERVO_MODES[2]:
+                new = min(hi, cur + b["speed"] * dt)
+            elif b["mode"] == SERVO_MODES[3]:
+                new = max(lo, cur - b["speed"] * dt)
+            else:
+                continue
+            if abs(new - cur) > 0.05:
+                self.set_angle(b["port"], new, b)
+
+
+# --------------------------------------------------------------------------- #
+# Main application
+# --------------------------------------------------------------------------- #
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("RoboMaster Controller")
+        self.geometry("1320x800")
+        self.minsize(1100, 700)
+
+        self.cfg = load_config()
+        self.pad = Gamepad()
+        self.servos = ServoManager(self)
+
+        self.ep = None
+        self.connected = False
+        self.connecting = False
+        self.cam_run = False
+        self.estop = False
+        self.slow = False
+        self.learning = False
+        self.prev_buttons = set()
+        self.grip_state = None
+        self.drive_was_nonzero = False
+        self.cmd = {"vx": 0.0, "vy": 0.0, "wz": 0.0, "arm_dx": 0.0, "arm_dy": 0.0}
+
+        self.telemetry = {}
+        self.tlock = threading.Lock()
+        self.frame = None
+        self.new_frame = False
+        self.frame_lock = threading.Lock()
+        self.cam_fps = 0.0
+        self.ui_q = queue.Queue()
+        self._err_t = {}
+        self._last = time.time()
+        self._hz = 20.0
+        self._arm_t = 0.0
+        self._slow_n = 0
+        self._connect_time = None
+
+        self._build_ui()
+        if SDK_ERROR:
+            self.log(f"robomaster SDK import failed: {SDK_ERROR}")
+            self.log("The GUI still runs so you can test the controller. pip install robomaster")
+
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(50, self._control_tick)
+        self.after(33, self._video_tick)
+        self.after(100, self._slow_tick)
+
+    # ----------------------------------------------------------------- UI --
+    def _build_ui(self):
+        top = ttk.Frame(self, padding=6)
+        top.pack(fill="x")
+        ttk.Label(top, text="Connection:").pack(side="left")
+        self.conn_var = tk.StringVar(value=self.cfg["conn_type"])
+        ttk.Combobox(top, textvariable=self.conn_var, values=["ap", "sta", "rndis"], width=7,
+                     state="readonly").pack(side="left", padx=4)
+        ttk.Label(top, text="Serial (sta, optional):").pack(side="left", padx=(8, 0))
+        self.sn_var = tk.StringVar(value=self.cfg["sn"])
+        ttk.Entry(top, textvariable=self.sn_var, width=18).pack(side="left", padx=4)
+        ttk.Label(top, text="Video:").pack(side="left", padx=(8, 0))
+        self.res_var = tk.StringVar(value=self.cfg["resolution"])
+        ttk.Combobox(top, textvariable=self.res_var, values=RESOLUTIONS, width=6,
+                     state="readonly").pack(side="left", padx=4)
+        self.btn_connect = ttk.Button(top, text="Connect", command=self.toggle_connect)
+        self.btn_connect.pack(side="left", padx=8)
+        self.btn_estop = tk.Button(top, text="E-STOP: OFF", width=12, command=self._toggle_estop,
+                                   bg="#2e7d32", fg="white", relief="raised")
+        self.btn_estop.pack(side="left", padx=4)
+        self.status_var = tk.StringVar(value="Disconnected")
+        ttk.Label(top, textvariable=self.status_var, font=("TkDefaultFont", 10, "bold")).pack(side="right")
+
+        main = ttk.PanedWindow(self, orient="horizontal")
+        main.pack(fill="both", expand=True, padx=6, pady=4)
+
+        left = ttk.Frame(main)
+        main.add(left, weight=3)
+        self.canvas = tk.Canvas(left, bg="#111", highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self._canvas_img = self.canvas.create_image(0, 0, anchor="center")
+        self._canvas_txt = self.canvas.create_text(10, 10, anchor="nw", fill="#aaa",
+                                                   text="No video - connect to the robot")
+        self.log_text = tk.Text(left, height=7, state="disabled", bg="#1b1b1b", fg="#ddd",
+                                font=("Consolas", 9))
+        self.log_text.pack(fill="x", pady=(6, 0))
+
+        right = ttk.Notebook(main)
+        main.add(right, weight=2)
+        self._build_status_tab(right)
+        self._build_controls_tab(right)
+        self._build_servo_tab(right)
+
+    def _build_status_tab(self, nb):
+        f = ttk.Frame(nb, padding=8)
+        nb.add(f, text="Status")
+        self.stat_vars = {}
+        rows = ["Battery", "Attitude (yaw/pitch/roll)", "Position (x/y/z m)", "Velocity (m/s, deg/s)",
+                "Wheel RPM", "Arm position (x/y)", "Gripper", "Camera FPS", "Control loop",
+                "Drive command", "Arm command", "Mode", "Uptime", "Controller"]
+        for i, name in enumerate(rows):
+            ttk.Label(f, text=name + ":").grid(row=i, column=0, sticky="w", pady=1)
+            v = tk.StringVar(value="-")
+            ttk.Label(f, textvariable=v, width=34).grid(row=i, column=1, sticky="w", padx=8)
+            self.stat_vars[name] = v
+
+        pv = ttk.LabelFrame(f, text="Controller input", padding=6)
+        pv.grid(row=len(rows), column=0, columnspan=2, sticky="we", pady=10)
+        self.axis_bars = {}
+        for i, name in enumerate(["LX", "LY", "RX", "RY", "LT", "RT"]):
+            ttk.Label(pv, text=name, width=3).grid(row=i, column=0)
+            pb = ttk.Progressbar(pv, maximum=100, length=220)
+            pb.grid(row=i, column=1, padx=4, pady=1)
+            self.axis_bars[name] = pb
+        self.btn_label = tk.StringVar(value="Buttons: -")
+        ttk.Label(pv, textvariable=self.btn_label).grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+    def _slider(self, parent, row, text, key, lo, hi, fmt="{:.2f}"):
+        ttk.Label(parent, text=text).grid(row=row, column=0, sticky="w", pady=4)
+        val = tk.Label(parent, width=7, anchor="e")
+        val.grid(row=row, column=2)
+
+        def on_change(v, key=key, val=val):
+            x = float(v)
+            self.cfg[key] = int(x) if key == "grip_power" else x
+            val.config(text=fmt.format(x))
+
+        s = ttk.Scale(parent, from_=lo, to=hi, command=on_change)
+        s.grid(row=row, column=1, sticky="we", padx=8)
+        s.set(self.cfg[key])
+        val.config(text=fmt.format(self.cfg[key]))
+        parent.columnconfigure(1, weight=1)
+
+    def _build_controls_tab(self, nb):
+        f = ttk.Frame(nb, padding=10)
+        nb.add(f, text="Controls")
+        self._slider(f, 0, "Max drive speed (m/s)", "max_speed", 0.1, 3.0)
+        self._slider(f, 1, "Max rotation (deg/s)", "max_rot", 20, 300, "{:.0f}")
+        self._slider(f, 2, "Slow-mode factor", "slow_factor", 0.1, 1.0)
+        self._slider(f, 3, "Arm speed (mm/s)", "arm_speed", 10, 120, "{:.0f}")
+        self._slider(f, 4, "Gripper power", "grip_power", 10, 100, "{:.0f}")
+        help_txt = (
+            "Left stick: drive / strafe\n"
+            "Right stick X: rotate     Right stick Y: arm up/down\n"
+            "RT / LT: arm extend / retract\n"
+            "A (hold): gripper open    B (hold): gripper close\n"
+            "X: recenter arm           Y: toggle slow mode\n"
+            "Start: emergency stop on/off\n\n"
+            "LB, RB, LS, RS, Back and the D-pad are free for servo\n"
+            "mappings (Servos tab)."
+        )
+        ttk.Label(f, text=help_txt, justify="left").grid(row=5, column=0, columnspan=3, sticky="w", pady=14)
+        ttk.Button(f, text="Save settings", command=self.save_config).grid(row=6, column=0, sticky="w")
+
+    def _build_servo_tab(self, nb):
+        f = ttk.Frame(nb, padding=8)
+        nb.add(f, text="Servos (PWM)")
+        cols = ("name", "port", "button", "mode", "A", "B")
+        self.tree = ttk.Treeview(f, columns=cols, show="headings", height=7, selectmode="browse")
+        for c, w in zip(cols, (110, 40, 80, 170, 40, 40)):
+            self.tree.heading(c, text=c.capitalize())
+            self.tree.column(c, width=w, anchor="w")
+        self.tree.pack(fill="x")
+        self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+
+        ed = ttk.LabelFrame(f, text="Binding editor", padding=8)
+        ed.pack(fill="x", pady=8)
+        self.b_name = tk.StringVar(value="Servo")
+        self.b_port = tk.IntVar(value=1)
+        self.b_btn = tk.StringVar(value="LB")
+        self.b_mode = tk.StringVar(value=SERVO_MODES[0])
+        self.b_a = tk.DoubleVar(value=0)
+        self.b_b = tk.DoubleVar(value=90)
+        self.b_speed = tk.DoubleVar(value=90)
+        self.b_min = tk.IntVar(value=500)
+        self.b_max = tk.IntVar(value=2500)
+
+        def row(r, label, widget):
+            ttk.Label(ed, text=label).grid(row=r, column=0, sticky="w", pady=2)
+            widget.grid(row=r, column=1, sticky="we", padx=6)
+
+        row(0, "Name", ttk.Entry(ed, textvariable=self.b_name))
+        row(1, "PWM port (1-6)", ttk.Spinbox(ed, from_=1, to=6, textvariable=self.b_port, width=5))
+        bf = ttk.Frame(ed)
+        ttk.Combobox(bf, textvariable=self.b_btn, values=BINDABLE_BUTTONS, state="readonly",
+                     width=12).pack(side="left")
+        self.btn_learn = ttk.Button(bf, text="Learn", width=8, command=self._start_learn)
+        self.btn_learn.pack(side="left", padx=6)
+        row(2, "Button", bf)
+        row(3, "Mode", ttk.Combobox(ed, textvariable=self.b_mode, values=SERVO_MODES, state="readonly"))
+        row(4, "Angle A (deg)", ttk.Spinbox(ed, from_=0, to=180, textvariable=self.b_a, width=7))
+        row(5, "Angle B (deg)", ttk.Spinbox(ed, from_=0, to=180, textvariable=self.b_b, width=7))
+        row(6, "Sweep speed (deg/s)", ttk.Spinbox(ed, from_=5, to=360, textvariable=self.b_speed, width=7))
+        row(7, "Pulse min (us)", ttk.Spinbox(ed, from_=300, to=1500, textvariable=self.b_min, width=7))
+        row(8, "Pulse max (us)", ttk.Spinbox(ed, from_=1500, to=3000, textvariable=self.b_max, width=7))
+        ed.columnconfigure(1, weight=1)
+
+        bar = ttk.Frame(f)
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Add", command=self._binding_add).pack(side="left")
+        ttk.Button(bar, text="Update selected", command=self._binding_update).pack(side="left", padx=6)
+        ttk.Button(bar, text="Delete", command=self._binding_delete).pack(side="left")
+
+        test = ttk.LabelFrame(f, text="Manual test (uses port + pulse range above)", padding=8)
+        test.pack(fill="x", pady=8)
+        self.test_lbl = tk.Label(test, text="90", width=5)
+        self.test_lbl.pack(side="right")
+        self.test_scale = ttk.Scale(test, from_=0, to=180, command=self._on_test_scale)
+        self.test_scale.set(90)
+        self.test_scale.pack(fill="x", side="left", expand=True)
+        self._refresh_tree()
+
+    # --------------------------------------------------- servo editor logic --
+    def _refresh_tree(self):
+        self.tree.delete(*self.tree.get_children())
+        for i, b in enumerate(self.cfg["bindings"]):
+            self.tree.insert("", "end", iid=str(i), values=(
+                b["name"], b["port"], b["button"], b["mode"], b["angle_a"], b["angle_b"]))
+        self.servos.reset_state()
+
+    def _read_editor(self):
+        try:
+            b = {"name": self.b_name.get().strip() or "Servo", "port": int(self.b_port.get()),
+                 "button": self.b_btn.get(), "mode": self.b_mode.get(),
+                 "angle_a": float(self.b_a.get()), "angle_b": float(self.b_b.get()),
+                 "speed": float(self.b_speed.get()), "min_us": int(self.b_min.get()),
+                 "max_us": int(self.b_max.get())}
+        except (tk.TclError, ValueError):
+            messagebox.showerror("Invalid value", "Please check the numeric fields.")
+            return None
+        if not 1 <= b["port"] <= 6:
+            messagebox.showerror("Invalid port", "PWM port must be 1-6.")
+            return None
+        if b["button"] not in BINDABLE_BUTTONS:
+            messagebox.showerror("Invalid button", "Pick a button (A, B, X, Y, Start are reserved).")
+            return None
+        return b
+
+    def _binding_add(self):
+        b = self._read_editor()
+        if b:
+            self.cfg["bindings"].append(b)
+            self._refresh_tree()
+            self.save_config()
+
+    def _binding_update(self):
+        sel = self.tree.selection()
+        b = self._read_editor()
+        if sel and b:
+            self.cfg["bindings"][int(sel[0])] = b
+            self._refresh_tree()
+            self.tree.selection_set(sel[0])
+            self.save_config()
+
+    def _binding_delete(self):
+        sel = self.tree.selection()
+        if sel:
+            del self.cfg["bindings"][int(sel[0])]
+            self._refresh_tree()
+            self.save_config()
+
+    def _on_tree_select(self, _evt=None):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        b = self.cfg["bindings"][int(sel[0])]
+        self.b_name.set(b["name"]); self.b_port.set(b["port"]); self.b_btn.set(b["button"])
+        self.b_mode.set(b["mode"]); self.b_a.set(b["angle_a"]); self.b_b.set(b["angle_b"])
+        self.b_speed.set(b["speed"]); self.b_min.set(b["min_us"]); self.b_max.set(b["max_us"])
+
+    def _start_learn(self):
+        self.learning = True
+        self.btn_learn.config(text="Press...")
+        self.after(8000, self._stop_learn)
+
+    def _stop_learn(self):
+        if self.learning:
+            self.learning = False
+        self.btn_learn.config(text="Learn")
+
+    def _on_test_scale(self, v):
+        angle = float(v)
+        self.test_lbl.config(text=f"{angle:.0f}")
+        try:
+            self.servos.output(int(self.b_port.get()), angle, int(self.b_min.get()), int(self.b_max.get()))
+        except (tk.TclError, ValueError):
+            pass
+
+    # -------------------------------------------------------------- logging --
+    def log(self, msg):
+        self.ui_q.put(("log", msg))
+
+    def log_rate(self, key, msg, every=2.0):
+        now = time.time()
+        if now - self._err_t.get(key, 0) > every:
+            self._err_t[key] = now
+            self.log(msg)
+
+    def _log_now(self, msg):
+        self.log_text.config(state="normal")
+        self.log_text.insert("end", time.strftime("%H:%M:%S ") + msg + "\n")
+        self.log_text.see("end")
+        self.log_text.config(state="disabled")
+
+    def save_config(self):
+        self.cfg["conn_type"] = self.conn_var.get()
+        self.cfg["sn"] = self.sn_var.get().strip()
+        self.cfg["resolution"] = self.res_var.get()
+        try:
+            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+                json.dump(self.cfg, f, indent=2)
+        except Exception as e:
+            self.log(f"Could not save config: {e!r}")
+
+    # ----------------------------------------------------------- connection --
+    def toggle_connect(self):
+        if self.connected:
+            self.disconnect()
+        elif not self.connecting:
+            if robot is None:
+                messagebox.showerror("SDK missing", f"robomaster SDK not available:\n{SDK_ERROR}")
+                return
+            self.save_config()
+            self.connecting = True
+            self.btn_connect.config(state="disabled")
+            self.status_var.set("Connecting...")
+            threading.Thread(target=self._connect_worker,
+                             args=(self.conn_var.get(), self.sn_var.get().strip(), self.res_var.get()),
+                             daemon=True).start()
+
+    def _connect_worker(self, conn_type, sn, res):
+        ep = None
+        try:
+            ep = robot.Robot()
+            kw = {"conn_type": conn_type}
+            if sn:
+                kw["sn"] = sn
+            ep.initialize(**kw)
+            res_const = {"360p": rm_camera.STREAM_360P, "540p": rm_camera.STREAM_540P,
+                         "720p": rm_camera.STREAM_720P}[res]
+            ep.camera.start_video_stream(display=False, resolution=res_const)
+            self._subscribe(ep)
+            self.ep = ep
+            self.cam_run = True
+            threading.Thread(target=self._cam_loop, args=(ep,), daemon=True).start()
+            self.ui_q.put(("connected", None))
+        except Exception as e:
+            self.log(f"Connect failed: {e!r}")
+            if ep is not None:
+                threading.Thread(target=self._close_worker, args=(ep,), daemon=True).start()
+            self.ui_q.put(("connect_failed", None))
+
+    def _subscribe(self, ep):
+        def sub(key, fn, **kw):
+            try:
+                fn(callback=lambda info, *a, key=key: self._set_tel(key, info), **kw)
+            except Exception as e:
+                self.log(f"Subscribe '{key}' failed: {e!r}")
+
+        sub("attitude", ep.chassis.sub_attitude, freq=5)
+        sub("position", ep.chassis.sub_position, freq=5)
+        sub("velocity", ep.chassis.sub_velocity, freq=5)
+        sub("esc", ep.chassis.sub_esc, freq=5)
+        sub("battery", ep.battery.sub_battery_info, freq=1)
+        sub("arm", ep.robotic_arm.sub_position, freq=5)
+        sub("gripper", ep.gripper.sub_status, freq=5)
+
+    def _set_tel(self, key, info):
+        with self.tlock:
+            self.telemetry[key] = info
+
+    def _cam_loop(self, ep):
+        n, t0 = 0, time.time()
+        while self.cam_run and self.ep is ep:
+            try:
+                img = ep.camera.read_cv2_image(strategy="newest", timeout=1.0)
+            except Exception:
+                time.sleep(0.05)
+                continue
+            if img is None:
+                time.sleep(0.01)
+                continue
+            with self.frame_lock:
+                self.frame = img
+                self.new_frame = True
+            n += 1
+            if time.time() - t0 >= 1.0:
+                self.cam_fps = n / (time.time() - t0)
+                n, t0 = 0, time.time()
+
+    def disconnect(self):
+        ep = self.ep
+        self.ep = None
+        self.cam_run = False
+        self.connected = False
+        self.grip_state = None
+        self.btn_connect.config(text="Connect")
+        self.status_var.set("Disconnected")
+        if ep is not None:
+            threading.Thread(target=self._close_worker, args=(ep,), daemon=True).start()
+
+    def _close_worker(self, ep):
+        steps = [
+            lambda: ep.chassis.drive_speed(x=0, y=0, z=0),
+            lambda: ep.gripper.pause(),
+            lambda: ep.chassis.unsub_attitude(), lambda: ep.chassis.unsub_position(),
+            lambda: ep.chassis.unsub_velocity(), lambda: ep.chassis.unsub_esc(),
+            lambda: ep.battery.unsub_battery_info(), lambda: ep.robotic_arm.unsub_position(),
+            lambda: ep.gripper.unsub_status(),
+            lambda: ep.camera.stop_video_stream(),
+            lambda: ep.close(),
+        ]
+        for s in steps:
+            try:
+                s()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------- control --
+    def _toggle_estop(self):
+        self.estop = not self.estop
+        if self.estop:
+            self.btn_estop.config(text="E-STOP: ON", bg="#c62828")
+            if self.connected:
+                self._rcall("estop", self.ep.chassis.drive_speed, x=0, y=0, z=0)
+                self._rcall("estop", self.ep.gripper.pause)
+                self.grip_state = None
+        else:
+            self.btn_estop.config(text="E-STOP: OFF", bg="#2e7d32")
+
+    def _rcall(self, label, fn, *a, **kw):
+        try:
+            return fn(*a, **kw)
+        except Exception as e:
+            self.log_rate(label, f"{label} error: {e!r}")
+
+    def _control_tick(self):
+        now = time.time()
+        dt = max(1e-3, min(now - self._last, 0.2))
+        self._last = now
+        self._hz = 0.9 * self._hz + 0.1 * (1.0 / dt)
+        try:
+            self._control(now, dt)
+        except Exception as e:
+            self.log_rate("ctl", f"Control error: {e!r}")
+        self.after(50, self._control_tick)
+
+    def _control(self, now, dt):
+        pad = self.pad
+        pad.poll()
+        pressed = set(pad.buttons)
+        new = pressed - self.prev_buttons
+        rel = self.prev_buttons - pressed
+        self.prev_buttons = pressed
+        ax = pad.axes
+        live = self.connected and self.ep is not None
+        scale = self.cfg["slow_factor"] if self.slow else 1.0
+
+        if self.learning:
+            cand = [b for b in sorted(new) if b in BINDABLE_BUTTONS]
+            if cand:
+                self.b_btn.set(cand[0])
+                self._stop_learn()
+            elif new & RESERVED_BUTTONS:
+                self.log_rate("learn", "A/B/X/Y/Start are reserved for built-in controls.")
+            new, rel = set(), set()
+
+        if "Start" in new:
+            self._toggle_estop()
+        if "Y" in new:
+            self.slow = not self.slow
+        if "X" in new and live and not self.estop:
+            self._rcall("arm recenter", self.ep.robotic_arm.recenter)
+
+        # gripper
+        want = None
+        if not self.estop:
+            if "A" in pressed:
+                want = "open"
+            elif "B" in pressed:
+                want = "close"
+        if live and want != self.grip_state:
+            power = int(self.cfg["grip_power"])
+            if want == "open":
+                self._rcall("gripper", self.ep.gripper.open, power=power)
+            elif want == "close":
+                self._rcall("gripper", self.ep.gripper.close, power=power)
+            else:
+                self._rcall("gripper", self.ep.gripper.pause)
+        self.grip_state = want
+
+        # servos on PWM ports
+        for b in new:
+            self.servos.press(b)
+        for b in rel:
+            self.servos.release(b)
+        self.servos.tick(dt, pressed)
+
+        # chassis
+        vx = -deadzone(ax["LY"]) * self.cfg["max_speed"] * scale
+        vy = deadzone(ax["LX"]) * self.cfg["max_speed"] * scale
+        wz = deadzone(ax["RX"]) * self.cfg["max_rot"] * scale
+        if self.estop:
+            vx = vy = wz = 0.0
+        self.cmd.update(vx=vx, vy=vy, wz=wz)
+        nonzero = abs(vx) + abs(vy) + abs(wz) > 1e-6
+        if live and (nonzero or self.drive_was_nonzero):
+            self._rcall("drive", self.ep.chassis.drive_speed, x=vx, y=vy, z=wz, timeout=0.3)
+        self.drive_was_nonzero = nonzero
+
+        # arm (relative moves, 5 per second)
+        if now - self._arm_t >= 0.2:
+            self._arm_t = now
+            step = self.cfg["arm_speed"] * 0.2 * scale
+            dx = deadzone(ax["RT"] - ax["LT"], 0.1) * step
+            dy = -deadzone(ax["RY"]) * step
+            if self.estop:
+                dx = dy = 0.0
+            self.cmd.update(arm_dx=dx, arm_dy=dy)
+            if live and (abs(dx) >= 1 or abs(dy) >= 1):
+                self._rcall("arm", self.ep.robotic_arm.move, x=int(round(dx)), y=int(round(dy)))
+
+    # --------------------------------------------------------------- video --
+    def _video_tick(self):
+        frame = None
+        with self.frame_lock:
+            if self.new_frame and self.frame is not None:
+                frame = self.frame
+                self.new_frame = False
+        if frame is not None:
+            try:
+                self._show_frame(frame)
+            except Exception as e:
+                self.log_rate("video", f"Video error: {e!r}")
+        elif not self.connected:
+            self.canvas.itemconfigure(self._canvas_txt, state="normal")
+        self.after(33, self._video_tick)
+
+    def _show_frame(self, frame):
+        frame = frame.copy()
+        h, w = frame.shape[:2]
+        if self.estop:
+            cv2.putText(frame, "E-STOP", (10, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 3)
+        elif self.slow:
+            cv2.putText(frame, "SLOW", (10, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 200, 255), 2)
+        cw, ch = max(self.canvas.winfo_width(), 2), max(self.canvas.winfo_height(), 2)
+        s = min(cw / w, ch / h)
+        frame = cv2.resize(frame, (max(1, int(w * s)), max(1, int(h * s))))
+        img = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
+        self.canvas.coords(self._canvas_img, cw // 2, ch // 2)
+        self.canvas.itemconfigure(self._canvas_img, image=img)
+        self.canvas.itemconfigure(self._canvas_txt, state="hidden")
+        self.canvas.image = img  # keep reference
+
+    # ---------------------------------------------------------- slow / stats --
+    def _slow_tick(self):
+        try:
+            while True:
+                kind, payload = self.ui_q.get_nowait()
+                if kind == "log":
+                    self._log_now(payload)
+                elif kind == "connected":
+                    self.connecting = False
+                    self.connected = True
+                    self._connect_time = time.time()
+                    self.btn_connect.config(text="Disconnect", state="normal")
+                    self.status_var.set("Connected")
+                    self.servos.on_connect()
+                    self._log_now("Connected.")
+                elif kind == "connect_failed":
+                    self.connecting = False
+                    self.connected = False
+                    self.btn_connect.config(text="Connect", state="normal")
+                    self.status_var.set("Connect failed")
+        except queue.Empty:
+            pass
+
+        # controller view (every tick)
+        for name, bar in self.axis_bars.items():
+            v = self.pad.axes[name]
+            bar["value"] = v * 100 if name in ("LT", "RT") else (v + 1) * 50
+        self.btn_label.set("Buttons: " + (", ".join(sorted(self.pad.buttons)) or "-"))
+
+        self._slow_n += 1
+        if self._slow_n % 3 == 0:
+            self._update_stats()
+        self.after(100, self._slow_tick)
+
+    def _fmt(self, key, fmt):
+        with self.tlock:
+            info = self.telemetry.get(key)
+        if info is None:
+            return "-"
+        try:
+            return fmt(info)
+        except Exception:
+            return str(info)
+
+    def _update_stats(self):
+        sv = self.stat_vars
+        sv["Battery"].set(self._fmt("battery", lambda i: f"{i} %" if isinstance(i, (int, float)) else str(i)))
+        sv["Attitude (yaw/pitch/roll)"].set(self._fmt("attitude", lambda i: "{:.1f} / {:.1f} / {:.1f}".format(*i[:3])))
+        sv["Position (x/y/z m)"].set(self._fmt("position", lambda i: "{:.2f} / {:.2f} / {:.2f}".format(*i[:3])))
+        sv["Velocity (m/s, deg/s)"].set(self._fmt("velocity", lambda i: "{:.2f} / {:.2f} / {:.1f}".format(*i[:3])))
+        sv["Wheel RPM"].set(self._fmt("esc", lambda i: " / ".join(str(int(x)) for x in i[0])))
+        sv["Arm position (x/y)"].set(self._fmt("arm", lambda i: "{} / {}".format(*i[:2])))
+        sv["Gripper"].set(self._fmt("gripper", str))
+        sv["Camera FPS"].set(f"{self.cam_fps:.1f}" if self.connected else "-")
+        sv["Control loop"].set(f"{self._hz:.0f} Hz")
+        c = self.cmd
+        sv["Drive command"].set(f"x {c['vx']:+.2f}  y {c['vy']:+.2f}  z {c['wz']:+.0f}")
+        sv["Arm command"].set(f"dx {c['arm_dx']:+.1f}  dy {c['arm_dy']:+.1f} mm")
+        sv["Mode"].set("E-STOP" if self.estop else ("SLOW" if self.slow else "NORMAL"))
+        sv["Uptime"].set(f"{int(time.time() - self._connect_time)} s" if self.connected and self._connect_time else "-")
+        sv["Controller"].set(self.pad.name)
+
+    # ---------------------------------------------------------------- close --
+    def _on_close(self):
+        self.save_config()
+        if self.ep is not None:
+            ep = self.ep
+            self.ep = None
+            self.cam_run = False
+            self.connected = False
+            self._close_worker(ep)
+        self.destroy()
+
+
+if __name__ == "__main__":
+    App().mainloop()

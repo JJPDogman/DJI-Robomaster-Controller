@@ -1,0 +1,4 @@
+robomaster
+opencv-python
+pillow
+pygame>=2.0
