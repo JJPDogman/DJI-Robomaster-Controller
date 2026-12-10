@@ -512,7 +512,7 @@ class ControllerWizard:
         now = time.time()
         if self.state == "rest":
             self.msg = ""
-            self.hist.append(raw)
+            self.hist.append({"axes": list(raw["axes"]), "buttons": list(raw["buttons"])})   # copy, not alias
             del self.hist[:-30]
             if now - self.t0 >= self.SETTLE_MIN and len(self.hist) >= 30 and self._stable():
                 self.rest = list(raw["axes"])
@@ -688,18 +688,13 @@ class ServoManager:
         self.output(port, angle, b["min_us"], b["max_us"])
 
     def output(self, port, angle, min_us, max_us):
-        ep = self.app.ep
-        if ep is None or not self.app.connected:
+        """Queue a PWM value. The robot thread sends it, so a slow reply never freezes the window."""
+        if self.app.ep is None or not self.app.connected:
             return
-        try:
-            if port not in self.freq_ready:
-                ep.chassis.set_pwm_freq(**{f"pwm{port}": self.PWM_FREQ})
-                self.freq_ready.add(port)
-            pulse = min_us + (angle / 180.0) * (max_us - min_us)
-            duty = round(pulse / (1_000_000 / self.PWM_FREQ) * 100.0, 2)
-            ep.chassis.set_pwm_value(**{f"pwm{port}": duty})
-        except Exception as e:
-            self.app.log_rate("pwm", f"PWM error (port {port}): {e!r}")
+        pulse = min_us + (angle / 180.0) * (max_us - min_us)
+        duty = round(pulse / (1_000_000 / self.PWM_FREQ) * 100.0, 2)
+        with self.app.cmd_lock:
+            self.app.pwm_pending[port] = duty       # only the newest value per port matters
 
     def press(self, button):
         for i, b in enumerate(self.bindings):
@@ -768,11 +763,22 @@ class App(tk.Tk):
         self.wizard = None                                  # running setup wizard, if any
         self._wiz_down = set()                              # keys held down during the keyboard wizard
 
+        # --- robot command thread state. The window thread only writes the latest wishes here;
+        #     one background thread talks to the robot, so a slow reply can never freeze the GUI.
+        self.cmd_lock = threading.Lock()
+        self.rq = queue.Queue()                 # one-shot jobs (gripper, recenter, ...)
+        self.drive_target = (0.0, 0.0, 0.0)     # latest wanted x, y, z speed
+        self.arm_rate = (0.0, 0.0)              # latest wanted arm speed, mm/s (x out, y up)
+        self.pwm_pending = {}                   # port -> latest duty cycle
+        self.worker_run = False
+
         self.telemetry = {}
         self.tlock = threading.Lock()
         self.frame = None
         self.new_frame = False
         self.frame_lock = threading.Lock()
+        self._canvas_size = (640, 360)          # video area size, so frames are scaled off the GUI thread
+        self._photo = None
         self.cam_fps = 0.0
         self.ui_q = queue.Queue()
         self._err_t = {}
@@ -1114,9 +1120,16 @@ class App(tk.Tk):
                          "720p": rm_camera.STREAM_720P}[res]
             ep.camera.start_video_stream(display=False, resolution=res_const)
             self._subscribe(ep)
+            with self.cmd_lock:
+                self.drive_target = (0.0, 0.0, 0.0)
+                self.arm_rate = (0.0, 0.0)
+                self.pwm_pending = {}
+            self.rq = queue.Queue()
             self.ep = ep
             self.cam_run = True
+            self.worker_run = True
             threading.Thread(target=self._cam_loop, args=(ep,), daemon=True).start()
+            threading.Thread(target=self._robot_loop, args=(ep,), daemon=True).start()
             self.ui_q.put(("connected", None))
         except Exception as e:
             self.log(f"Connect failed: {e!r}")
@@ -1143,6 +1156,84 @@ class App(tk.Tk):
         with self.tlock:
             self.telemetry[key] = info
 
+    # ----------------------------------------------------- robot command thread --
+    def _submit(self, label, fn, *a, **kw):
+        """Run a robot call on the robot thread (never on the GUI thread)."""
+        self.rq.put(lambda: self._rcall(label, fn, *a, **kw))
+
+    @staticmethod
+    def _arm_busy(ep):
+        """True while the SDK is still running an arm move.
+
+        Sending a second arm move while one is running makes the SDK raise an error *while
+        holding its internal lock* and never release it, which deadlocks everything that
+        touches that lock afterwards. So we only ever send when the arm is idle.
+        """
+        disp = getattr(ep.robotic_arm, "_action_dispatcher", None) or getattr(ep, "action_dispatcher", None)
+        try:
+            if disp is not None:
+                return bool(disp.has_in_progress_actions)
+        except Exception:
+            pass
+        return None             # unknown (SDK internals changed): the caller falls back to timing
+
+    def _arm_recenter(self, ep):
+        end = time.time() + 2.0
+        while self._arm_busy(ep) and time.time() < end and self.ep is ep:
+            time.sleep(0.02)
+        if self._arm_busy(ep):
+            self.log_rate("arm", "Arm is still busy - recenter skipped.")
+            return
+        self._rcall("arm recenter", ep.robotic_arm.recenter)
+
+    def _robot_loop(self, ep):
+        """The only place that talks to the robot while connected (about 20 times a second)."""
+        sent_nonzero = False
+        last_arm = last_arm_sent = time.time()
+        while self.worker_run and self.ep is ep:
+            t_loop = time.time()
+
+            # 1. one-shot jobs, in order
+            try:
+                while True:
+                    self.rq.get_nowait()()
+            except queue.Empty:
+                pass
+
+            # 2. PWM servo outputs (latest value per port)
+            with self.cmd_lock:
+                pwm, self.pwm_pending = self.pwm_pending, {}
+            for port, duty in pwm.items():
+                if port not in self.servos.freq_ready:
+                    self._rcall("pwm", ep.chassis.set_pwm_freq, **{f"pwm{port}": ServoManager.PWM_FREQ})
+                    self.servos.freq_ready.add(port)
+                self._rcall("pwm", ep.chassis.set_pwm_value, **{f"pwm{port}": duty})
+
+            # 3. drive: always send the newest wanted speed (and one final stop)
+            with self.cmd_lock:
+                x, y, z = self.drive_target
+                rx, ry = self.arm_rate
+            nonzero = abs(x) + abs(y) + abs(z) > 1e-6
+            if nonzero or sent_nonzero:
+                self._rcall("drive", ep.chassis.drive_speed, x=x, y=y, z=z, timeout=0.3)
+            sent_nonzero = nonzero
+
+            # 4. arm: small relative steps, only when the previous step has finished
+            now = time.time()
+            busy = self._arm_busy(ep)
+            if busy is None:                          # can't ask the SDK: leave a safe gap between moves
+                busy = (now - last_arm_sent) < 0.5
+            if abs(rx) < 1e-6 and abs(ry) < 1e-6:
+                last_arm = now
+            elif not busy:
+                dt = min(now - last_arm, 0.4)
+                mx, my = int(round(rx * dt)), int(round(ry * dt))
+                if abs(mx) >= 1 or abs(my) >= 1:
+                    last_arm = last_arm_sent = now
+                    self._rcall("arm", ep.robotic_arm.move, x=mx, y=my)
+
+            time.sleep(max(0.0, 0.05 - (time.time() - t_loop)))
+
     def _cam_loop(self, ep):
         n, t0 = 0, time.time()
         while self.cam_run and self.ep is ep:
@@ -1153,6 +1244,20 @@ class App(tk.Tk):
                 continue
             if img is None:
                 time.sleep(0.01)
+                continue
+            # Scale + colour-convert here, off the GUI thread, so the window only has to show it.
+            try:
+                h, w = img.shape[:2]
+                cw, ch = self._canvas_size
+                s = min(cw / w, ch / h)
+                img = cv2.resize(img, (max(1, int(w * s)), max(1, int(h * s))))
+                if self.estop:
+                    cv2.putText(img, "E-STOP", (10, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 3)
+                elif self.slow:
+                    cv2.putText(img, "SLOW", (10, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 200, 255), 2)
+                img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+            except Exception as e:
+                self.log_rate("video", f"Video error: {e!r}")
                 continue
             with self.frame_lock:
                 self.frame = img
@@ -1166,6 +1271,7 @@ class App(tk.Tk):
         ep = self.ep
         self.ep = None
         self.cam_run = False
+        self.worker_run = False
         self.connected = False
         self.grip_state = None
         self.btn_connect.config(text="Connect")
@@ -1534,9 +1640,16 @@ class App(tk.Tk):
         self.estop = not self.estop
         if self.estop:
             self.btn_estop.config(text="E-STOP: ON", bg="#c62828")
-            if self.connected:
-                self._rcall("estop", self.ep.chassis.drive_speed, x=0, y=0, z=0)
-                self._rcall("estop", self.ep.gripper.pause)
+            with self.cmd_lock:
+                self.drive_target = (0.0, 0.0, 0.0)
+                self.arm_rate = (0.0, 0.0)
+            ep = self.ep
+            if self.connected and ep is not None:
+                # Own thread, so the stop goes out even if the robot thread is waiting on a reply.
+                def _stop():
+                    self._rcall("estop", ep.chassis.drive_speed, x=0, y=0, z=0)
+                    self._rcall("estop", ep.gripper.pause)
+                threading.Thread(target=_stop, daemon=True).start()
                 self.grip_state = None
         else:
             self.btn_estop.config(text="E-STOP: OFF", bg="#2e7d32")
@@ -1605,7 +1718,8 @@ class App(tk.Tk):
         if "Y" in new:
             self.slow = not self.slow
         if "X" in new and live and not self.estop:
-            self._rcall("arm recenter", self.ep.robotic_arm.recenter)
+            ep = self.ep
+            self.rq.put(lambda ep=ep: self._arm_recenter(ep))
 
         # gripper
         want = None
@@ -1616,12 +1730,13 @@ class App(tk.Tk):
                 want = "close"
         if live and want != self.grip_state:
             power = int(self.cfg["grip_power"])
+            ep = self.ep
             if want == "open":
-                self._rcall("gripper", self.ep.gripper.open, power=power)
+                self._submit("gripper", ep.gripper.open, power=power)
             elif want == "close":
-                self._rcall("gripper", self.ep.gripper.close, power=power)
+                self._submit("gripper", ep.gripper.close, power=power)
             else:
-                self._rcall("gripper", self.ep.gripper.pause)
+                self._submit("gripper", ep.gripper.pause)
         self.grip_state = want
 
         # servos on PWM ports
@@ -1638,22 +1753,18 @@ class App(tk.Tk):
         if self.estop:
             vx = vy = wz = 0.0
         self.cmd.update(vx=vx, vy=vy, wz=wz)
-        nonzero = abs(vx) + abs(vy) + abs(wz) > 1e-6
-        if live and (nonzero or self.drive_was_nonzero):
-            self._rcall("drive", self.ep.chassis.drive_speed, x=vx, y=vy, z=wz, timeout=0.3)
-        self.drive_was_nonzero = nonzero
 
-        # arm (relative moves, 5 per second)
-        if now - self._arm_t >= 0.2:
-            self._arm_t = now
-            step = self.cfg["arm_speed"] * 0.2 * scale
-            dx = deadzone(ax["RT"] - ax["LT"], 0.1) * step
-            dy = -deadzone(ax["RY"]) * step
-            if self.estop:
-                dx = dy = 0.0
-            self.cmd.update(arm_dx=dx, arm_dy=dy)
-            if live and (abs(dx) >= 1 or abs(dy) >= 1):
-                self._rcall("arm", self.ep.robotic_arm.move, x=int(round(dx)), y=int(round(dy)))
+        # arm: wanted speed in mm/s (the robot thread turns it into safe small steps)
+        rate_x = deadzone(ax["RT"] - ax["LT"], 0.1) * self.cfg["arm_speed"] * scale
+        rate_y = -deadzone(ax["RY"]) * self.cfg["arm_speed"] * scale
+        if self.estop:
+            rate_x = rate_y = 0.0
+        self.cmd.update(arm_dx=rate_x * 0.2, arm_dy=rate_y * 0.2)     # shown as mm per 0.2 s
+
+        # hand the newest wishes to the robot thread (it does the actual, possibly slow, sending)
+        with self.cmd_lock:
+            self.drive_target = (vx, vy, wz) if live else (0.0, 0.0, 0.0)
+            self.arm_rate = (rate_x, rate_y) if live else (0.0, 0.0)
 
     # --------------------------------------------------------------- video --
     def _video_tick(self):
@@ -1672,20 +1783,18 @@ class App(tk.Tk):
         self.after(33, self._video_tick)
 
     def _show_frame(self, frame):
-        frame = frame.copy()
-        h, w = frame.shape[:2]
-        if self.estop:
-            cv2.putText(frame, "E-STOP", (10, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 3)
-        elif self.slow:
-            cv2.putText(frame, "SLOW", (10, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 200, 255), 2)
+        """frame is already scaled and RGB (done on the camera thread); just display it."""
         cw, ch = max(self.canvas.winfo_width(), 2), max(self.canvas.winfo_height(), 2)
-        s = min(cw / w, ch / h)
-        frame = cv2.resize(frame, (max(1, int(w * s)), max(1, int(h * s))))
-        img = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
+        self._canvas_size = (cw, ch)
+        pil = Image.fromarray(frame)
+        photo = self._photo
+        if photo is not None and photo.width() == pil.width and photo.height() == pil.height:
+            photo.paste(pil)                      # reuse the image: no new allocation per frame
+        else:
+            photo = self._photo = ImageTk.PhotoImage(pil)
+            self.canvas.itemconfigure(self._canvas_img, image=photo)
         self.canvas.coords(self._canvas_img, cw // 2, ch // 2)
-        self.canvas.itemconfigure(self._canvas_img, image=img)
         self.canvas.itemconfigure(self._canvas_txt, state="hidden")
-        self.canvas.image = img  # keep reference
 
     # ---------------------------------------------------------- slow / stats --
     def _slow_tick(self):
