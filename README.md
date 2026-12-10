@@ -3,6 +3,10 @@ Disclaimer: This program was built in python by Claude Sonnet 5.5
 What it does:
 This program was built to control a DJI Robomaster EP over Wi-Fi with a wired or wireless controller.
 
+How to install:
+Go to the releases tab on the right in GitHub and download the latest RoboMasterController.zip file
+(That zip contains the RoboMasterController.exe file once you extract it.)
+
 How to use:
 1. Connect your wired or wireless controller to you computer of choice.
    (If your controller is not Xbox layout, you can calibrate it in the input setup tab once the program is open.)
