@@ -60,11 +60,12 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import pygame
 
 try:
-    from robomaster import robot, camera as rm_camera
+    from robomaster import robot, camera as rm_camera, conn as rm_conn
     SDK_ERROR = None
 except Exception as exc:  # GUI still opens so you can test the controller
     robot = None
     rm_camera = None
+    rm_conn = None
     SDK_ERROR = repr(exc)
 
 # When bundled into an exe, keep the settings file next to the exe (portable),
@@ -1100,7 +1101,12 @@ class App(tk.Tk):
         ep = None
         try:
             ep = robot.Robot()
-            kw = {"conn_type": conn_type}
+            # The SDK compares the connection type with `is` (object identity), so it must be
+            # the SDK's own constant object - text from a dropdown is a different object and
+            # makes the SDK fail with "proxy_addr referenced before assignment".
+            sdk_conn = {"ap": rm_conn.CONNECTION_WIFI_AP, "sta": rm_conn.CONNECTION_WIFI_STA,
+                        "rndis": rm_conn.CONNECTION_USB_RNDIS}[conn_type]
+            kw = {"conn_type": sdk_conn}
             if sn:
                 kw["sn"] = sn
             ep.initialize(**kw)
