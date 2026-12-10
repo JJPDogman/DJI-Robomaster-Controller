@@ -27,8 +27,3 @@ How to use:
 
 6. OPTIONAL: If you have servos connected to the 1-6 PWM ports on the back of the Robomaster, those servos can be setup
    and put on different buttons on the controller in the Servos (PWM) tab.
-
-Current Issues:
-Some issues I have seen while using the program are the program crashing when trying to move the arm. The program has also crashed after a little
-while of driving around. I don't know if these problems are just because of the computer I am using currently not being powerful enough, but the
-goal is to get it optimised enough to work without crashing and with low latency.
