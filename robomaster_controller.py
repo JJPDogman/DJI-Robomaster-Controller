@@ -760,7 +760,12 @@ class App(tk.Tk):
         self._key_jobs = {}        # pending key-release debounce timers
         self.input_axes = {k: 0.0 for k in AXIS_MAP}
         self.input_buttons = set()
-        self.input_name = "Keyboard (no controller)"
+        self.input_name = KEYBOARD_LABEL
+        self.keymap = dict(self.cfg["input"]["keyboard"])   # control -> key name
+        self.input_source = KEYBOARD_LABEL                  # "Keyboard" or a controller name
+        self.input_mode = "keyboard"                        # "keyboard" or "pad"
+        self.wizard = None                                  # running setup wizard, if any
+        self._wiz_down = set()                              # keys held down during the keyboard wizard
 
         self.telemetry = {}
         self.tlock = threading.Lock()
@@ -777,6 +782,7 @@ class App(tk.Tk):
         self._connect_time = None
 
         self._build_ui()
+        self._init_input_source()
         if SDK_ERROR:
             self.log(f"robomaster SDK import failed: {SDK_ERROR}")
             self.log("The GUI still runs so you can test the controller. pip install robomaster")
@@ -802,11 +808,18 @@ class App(tk.Tk):
                      state="readonly").pack(side="left", padx=4)
         ttk.Label(top, text="Serial (sta, optional):").pack(side="left", padx=(8, 0))
         self.sn_var = tk.StringVar(value=self.cfg["sn"])
-        ttk.Entry(top, textvariable=self.sn_var, width=18).pack(side="left", padx=4)
+        ttk.Entry(top, textvariable=self.sn_var, width=14).pack(side="left", padx=4)
         ttk.Label(top, text="Video:").pack(side="left", padx=(8, 0))
         self.res_var = tk.StringVar(value=self.cfg["resolution"])
         ttk.Combobox(top, textvariable=self.res_var, values=RESOLUTIONS, width=6,
                      state="readonly").pack(side="left", padx=4)
+        ttk.Label(top, text="Input:").pack(side="left", padx=(8, 0))
+        self.input_var = tk.StringVar(value=KEYBOARD_LABEL)
+        self.input_combo = ttk.Combobox(top, textvariable=self.input_var, values=[KEYBOARD_LABEL],
+                                        width=24, state="readonly")
+        self.input_combo.pack(side="left", padx=4)
+        self.input_combo.bind("<<ComboboxSelected>>", self._on_input_selected)
+        ttk.Button(top, text="Rescan", width=7, command=self._rescan_inputs).pack(side="left")
         self.btn_connect = ttk.Button(top, text="Connect", command=self.toggle_connect)
         self.btn_connect.pack(side="left", padx=8)
         self.btn_estop = tk.Button(top, text="E-STOP: OFF", width=12, command=self._toggle_estop,
@@ -834,6 +847,7 @@ class App(tk.Tk):
         self._build_status_tab(right)
         self._build_controls_tab(right)
         self._build_servo_tab(right)
+        self._build_input_tab(right)
 
     def _build_status_tab(self, nb):
         f = ttk.Frame(nb, padding=8)
@@ -892,11 +906,13 @@ class App(tk.Tk):
             "Start: emergency stop on/off\n\n"
             "LB, RB, LS, RS, Back and the D-pad are free for servo\n"
             "mappings (Servos tab).\n\n"
-            "No controller? The keyboard works automatically:\n"
-            "W/S drive, A/D strafe, Q/E rotate, I/K arm up/down,\n"
-            "L/J arm out/in, Z open, X close, C recenter, F slow,\n"
-            "Esc e-stop. Servo buttons: 1 LB, 2 RB, 3 LS, 4 RS,\n"
-            "5 Back, 6-9 D-pad up/down/left/right.\n"
+            "Pick your controller (or Keyboard) in the Input dropdown\n"
+            "at the top. Different layout? Use the Input Setup tab to\n"
+            "calibrate it, or to rebind keys, step by step.\n\n"
+            "Default keyboard keys: W/S drive, A/D strafe, Q/E rotate,\n"
+            "I/K arm up/down, L/J arm out/in, Z open, X close,\n"
+            "C recenter, F slow, Esc e-stop. Servo buttons: 1 LB,\n"
+            "2 RB, 3 LS, 4 RS, 5 Back, 6-9 D-pad up/down/left/right.\n"
             "Click the video area first so the window has focus."
         )
         ttk.Label(f, text=help_txt, justify="left").grid(row=5, column=0, columnspan=3, sticky="w", pady=14)
@@ -1056,6 +1072,8 @@ class App(tk.Tk):
         self.cfg["conn_type"] = self.conn_var.get()
         self.cfg["sn"] = self.sn_var.get().strip()
         self.cfg["resolution"] = self.res_var.get()
+        self.cfg["input"]["source"] = self.input_source
+        self.cfg["input"]["keyboard"] = dict(self.keymap)
         try:
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
                 json.dump(self.cfg, f, indent=2)
@@ -1191,17 +1209,29 @@ class App(tk.Tk):
                 return True
         return False
 
+    def _key_set(self):
+        return set(self.keymap.values())
+
     def _on_key_press(self, e):
         k = e.keysym.lower()
         job = self._key_jobs.pop(k, None)
         if job is not None:
             self.after_cancel(job)
-        if k in KEYBOARD_KEYS and not self._typing_in_widget():
+        if self._typing_in_widget():
+            return
+        w = self.wizard
+        if w is not None:
+            # Keyboard setup wizard: every key press is an answer (ignore auto-repeat).
+            if w.kind == "keyboard" and k not in self._wiz_down:
+                self._wiz_down.add(k)
+                w.on_key(k)
+            return
+        if self.input_mode == "keyboard" and k in self._key_set():
             self.keys.add(k)
 
     def _on_key_release(self, e):
         k = e.keysym.lower()
-        if k not in KEYBOARD_KEYS:
+        if k not in self.keys and k not in self._wiz_down:
             return
         # Debounce: X11 key auto-repeat sends release+press pairs while a key is held.
         job = self._key_jobs.pop(k, None)
@@ -1212,6 +1242,7 @@ class App(tk.Tk):
     def _drop_key(self, k):
         self._key_jobs.pop(k, None)
         self.keys.discard(k)
+        self._wiz_down.discard(k)
 
     def _on_focus_out(self, _e):
         # If the whole app lost focus, release every key so the robot stops.
@@ -1225,13 +1256,17 @@ class App(tk.Tk):
 
     def _keyboard_state(self):
         """Turn held keys into the same axes/buttons a gamepad would report."""
-        k = self.keys
+        km, held_keys = self.keymap, self.keys
+
+        def held(cid):
+            key = km.get(cid)
+            return key is not None and key in held_keys
 
         def axis(pos, neg):
-            return (1.0 if pos in k else 0.0) - (1.0 if neg in k else 0.0)
+            return (1.0 if held(pos) else 0.0) - (1.0 if held(neg) else 0.0)
 
         ax = {name: 0.0 for name in AXIS_MAP}
-        lx, ly = axis("d", "a"), axis("s", "w")      # LY is -1 when pushed up (forward)
+        lx, ly = axis("LX+", "LX-"), axis("LY+", "LY-")   # LY is -1 when pushed up (forward)
         if lx and ly:
             # Keep diagonals from being 41% faster. The value is chosen so that after the
             # 0.12 stick deadzone is applied the combined speed is exactly the maximum.
@@ -1239,12 +1274,254 @@ class App(tk.Tk):
             lx *= diag
             ly *= diag
         ax["LX"], ax["LY"] = lx, ly
-        ax["RX"] = axis("e", "q")
-        ax["RY"] = axis("k", "i")                     # I = stick up = arm up
-        ax["RT"] = 1.0 if "l" in k else 0.0           # arm out
-        ax["LT"] = 1.0 if "j" in k else 0.0           # arm in
-        buttons = {btn for key, btn in KEY_BUTTONS.items() if key in k}
+        ax["RX"] = axis("RX+", "RX-")
+        ax["RY"] = axis("RY+", "RY-")                      # RY- = stick up = arm up
+        ax["RT"] = 1.0 if held("RT") else 0.0              # arm out
+        ax["LT"] = 1.0 if held("LT") else 0.0              # arm in
+        buttons = {n for n in BUTTON_NAMES if held(n)}
         return ax, buttons
+
+    # --------------------------------------------------- input source / setup --
+    def _pad_mapping_for(self, name):
+        """Saved layout for this controller merged over the Xbox default."""
+        m = default_pad_mapping()
+        saved = self.cfg["input"]["pads"].get(name)
+        if isinstance(saved, dict):
+            m.update({k: v for k, v in saved.items() if isinstance(v, dict)})
+        return m
+
+    def _input_values(self):
+        vals = [KEYBOARD_LABEL] + [lbl for lbl, _ in self.pad.labels()]
+        if self.input_source not in vals:
+            vals.append(self.input_source + NOT_CONNECTED)    # remembered, but unplugged
+        return vals
+
+    def _refresh_inputs(self):
+        """Update the dropdown, and re-attach the chosen controller if it was just plugged in."""
+        if self.input_mode == "pad" and self.pad.js is None:
+            iid = dict(self.pad.labels()).get(self.input_source)
+            if iid is not None:
+                self.pad.select(iid)
+                self.pad.mapping = self._pad_mapping_for(self.pad.name)
+                self.log("Controller connected: " + self.pad.name)
+        vals = self._input_values()
+        self.input_combo.configure(values=vals)
+        cur = self.input_source
+        if self.input_mode == "pad" and self.pad.js is None:
+            cur += NOT_CONNECTED
+        self.input_var.set(cur)
+
+    def _apply_input_source(self, label):
+        self.input_source = label
+        self.keys.clear()
+        self._wiz_down.clear()
+        if label == KEYBOARD_LABEL:
+            self.input_mode = "keyboard"
+            self.pad.select(None)
+        else:
+            self.input_mode = "pad"
+            iid = dict(self.pad.labels()).get(label)
+            self.pad.select(iid)
+            if iid is not None:
+                self.pad.mapping = self._pad_mapping_for(self.pad.name)
+        self._refresh_inputs()
+        self._update_setup_info()
+
+    def _init_input_source(self):
+        src = self.cfg["input"].get("source")
+        labels = [lbl for lbl, _ in self.pad.labels()]
+        if not src:                                  # first run: first controller if any, else keyboard
+            src = labels[0] if labels else KEYBOARD_LABEL
+        self._apply_input_source(src)
+
+    def _on_input_selected(self, _e=None):
+        label = self.input_var.get()
+        if label.endswith(NOT_CONNECTED):
+            label = label[:-len(NOT_CONNECTED)]
+        if self.wizard is not None:
+            self._cancel_wizard("Setup cancelled because the input was changed.")
+        self._apply_input_source(label)
+        self.save_config()
+        self.after_idle(self.focus_set)
+
+    def _rescan_inputs(self):
+        self.pad.poll()
+        self.pad.scan()
+        self.pad.changed = False
+        self._refresh_inputs()
+        n = len(self.pad.devices)
+        self.log("Rescan: %d controller%s found." % (n, "" if n == 1 else "s"))
+
+    # ---- setup wizards
+    def _start_controller_wizard(self):
+        if self.input_mode != "pad" or self.pad.js is None:
+            messagebox.showinfo("Pick a controller",
+                                "Choose a connected controller in the Input dropdown at the top first.")
+            return
+        self.keys.clear()
+        self.wizard = ControllerWizard(self.pad.name, self.pad.mapping)
+        self.wiz_result.set("")
+        self.focus_set()
+        self._update_wizard_ui()
+
+    def _start_keyboard_wizard(self):
+        self.keys.clear()
+        self._wiz_down.clear()
+        self.wizard = KeyboardWizard(self.keymap)
+        self.wiz_result.set("")
+        self.focus_set()                 # so the Space/Enter key can't click a button
+        self._update_wizard_ui()
+
+    def _cancel_wizard(self, msg="Setup cancelled - nothing was changed."):
+        self.wizard = None
+        self._wiz_down.clear()
+        self.wiz_result.set(msg)
+        self._update_wizard_ui()
+
+    def _wizard_skip(self):
+        if self.wizard is not None:
+            self.wizard.skip()
+            self.focus_set()
+
+    def _wizard_back(self):
+        if self.wizard is not None:
+            self.wizard.back()
+            self.focus_set()
+
+    def _finish_wizard(self):
+        w = self.wizard
+        self.wizard = None
+        self._wiz_down.clear()
+        self.keys.clear()
+        if w.kind == "controller":
+            self.pad.mapping = w.mapping
+            self.cfg["input"]["pads"][w.name] = json.loads(json.dumps(w.mapping))
+            msg = "Saved the layout for '%s'. Move the controller and watch the Status tab to check it." % w.name
+        else:
+            self.keymap = w.result()
+            self.cfg["input"]["keyboard"] = dict(self.keymap)
+            msg = "Saved your new keyboard layout."
+        self.save_config()
+        self.wiz_result.set(msg)
+        self.log(msg)
+        self._update_setup_info()
+        self._update_wizard_ui()
+
+    def _reset_controller_layout(self):
+        if self.input_mode != "pad" or self.pad.js is None:
+            messagebox.showinfo("Pick a controller", "Choose a connected controller in the Input dropdown first.")
+            return
+        self.cfg["input"]["pads"].pop(self.pad.name, None)
+        self.pad.mapping = default_pad_mapping()
+        self.save_config()
+        self.wiz_result.set("'%s' is back on the standard Xbox layout." % self.pad.name)
+        self._update_setup_info()
+
+    def _reset_keyboard_layout(self):
+        self.keymap = dict(DEFAULT_KEYMAP)
+        self.cfg["input"]["keyboard"] = dict(self.keymap)
+        self.keys.clear()
+        self.save_config()
+        self.wiz_result.set("Keyboard keys are back to the defaults.")
+        self._update_setup_info()
+
+    def _keymap_text(self):
+        km = self.keymap
+        rows = []
+        for sid, label in KEYBOARD_STEPS:
+            key = km.get(sid)
+            rows.append("%-34s %s" % (label.lower().capitalize(), key.upper() if key and len(key) == 1 else (key or "-")))
+        half = (len(rows) + 1) // 2
+        left, right = rows[:half], rows[half:]
+        return "\n".join(l + ("    " + r if i < len(right) else "") for i, (l, r) in enumerate(
+            zip(left, right + [""] * (len(left) - len(right)))))
+
+    def _update_setup_info(self):
+        if self.input_mode == "pad":
+            if self.pad.js is not None:
+                cal = self.pad.name in self.cfg["input"]["pads"]
+                self.setup_info.set("Selected: %s\nLayout: %s" % (
+                    self.pad.name, "calibrated by you" if cal else "standard Xbox layout (not calibrated)"))
+            else:
+                self.setup_info.set("Selected: %s\nNot connected right now." % self.input_source)
+        else:
+            self.setup_info.set("Selected: Keyboard\n(pick a controller in the Input dropdown to calibrate it)")
+        self.keymap_lbl.config(text=self._keymap_text())
+
+    def _update_wizard_ui(self):
+        w = self.wizard
+        if w is None:
+            self.wiz_title.set("No setup running")
+            self.wiz_prompt.set("Start a setup above. Robot control is paused while it runs.")
+            self.wiz_status.set("")
+            self.wiz_bar["value"] = 0
+            for b in (self.wiz_skip, self.wiz_back, self.wiz_cancel):
+                b.state(["disabled"])
+            return
+        title, prompt, status, frac = w.view()
+        self.wiz_title.set(title)
+        self.wiz_prompt.set(prompt)
+        self.wiz_status.set(status)
+        self.wiz_bar["value"] = frac * 100
+        for b in (self.wiz_skip, self.wiz_back, self.wiz_cancel):
+            b.state(["!disabled"])
+
+    def _build_input_tab(self, nb):
+        f = ttk.Frame(nb, padding=10)
+        nb.add(f, text="Input Setup")
+        self.setup_info = tk.StringVar(value="")
+        self.wiz_result = tk.StringVar(value="")
+        self.wiz_title = tk.StringVar(value="")
+        self.wiz_prompt = tk.StringVar(value="")
+        self.wiz_status = tk.StringVar(value="")
+        self.raw_var = tk.StringVar(value="")
+
+        ttk.Label(f, text="Use the Input dropdown at the top to choose what drives the robot.",
+                  wraplength=380, justify="left").pack(anchor="w")
+        ttk.Label(f, textvariable=self.setup_info, justify="left").pack(anchor="w", pady=(6, 4))
+
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=2)
+        ttk.Button(row, text="Calibrate controller...", takefocus=False,
+                   command=self._start_controller_wizard).pack(side="left")
+        ttk.Button(row, text="Reset to Xbox layout", takefocus=False,
+                   command=self._reset_controller_layout).pack(side="left", padx=6)
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=2)
+        ttk.Button(row, text="Rebind keyboard...", takefocus=False,
+                   command=self._start_keyboard_wizard).pack(side="left")
+        ttk.Button(row, text="Reset keys to default", takefocus=False,
+                   command=self._reset_keyboard_layout).pack(side="left", padx=6)
+
+        box = ttk.LabelFrame(f, text="Setup wizard", padding=8)
+        box.pack(fill="x", pady=8)
+        ttk.Label(box, textvariable=self.wiz_title, font=("TkDefaultFont", 9, "bold")).pack(anchor="w")
+        ttk.Label(box, textvariable=self.wiz_prompt, font=("TkDefaultFont", 11, "bold"),
+                  wraplength=370, justify="left").pack(anchor="w", pady=(4, 2))
+        ttk.Label(box, textvariable=self.wiz_status, wraplength=370, justify="left",
+                  foreground="#555").pack(anchor="w", pady=(0, 4))
+        self.wiz_bar = ttk.Progressbar(box, maximum=100)
+        self.wiz_bar.pack(fill="x", pady=4)
+        br = ttk.Frame(box)
+        br.pack(fill="x")
+        self.wiz_back = ttk.Button(br, text="Back", takefocus=False, command=self._wizard_back)
+        self.wiz_back.pack(side="left")
+        self.wiz_skip = ttk.Button(br, text="Skip", takefocus=False, command=self._wizard_skip)
+        self.wiz_skip.pack(side="left", padx=6)
+        self.wiz_cancel = ttk.Button(br, text="Cancel", takefocus=False,
+                                     command=lambda: self._cancel_wizard())
+        self.wiz_cancel.pack(side="left")
+        ttk.Label(f, textvariable=self.wiz_result, wraplength=380, justify="left",
+                  foreground="#1b6e2e").pack(anchor="w")
+
+        ttk.Label(f, text="Current keyboard keys:", font=("TkDefaultFont", 9, "bold")).pack(anchor="w", pady=(10, 2))
+        self.keymap_lbl = tk.Label(f, text="", justify="left", anchor="w", font=("Consolas", 8))
+        self.keymap_lbl.pack(anchor="w")
+        ttk.Label(f, text="Raw controller reading (what the hardware reports):",
+                  font=("TkDefaultFont", 9, "bold")).pack(anchor="w", pady=(10, 2))
+        ttk.Label(f, textvariable=self.raw_var, wraplength=380, justify="left",
+                  font=("Consolas", 8)).pack(anchor="w")
+        self._update_wizard_ui()
 
     # ------------------------------------------------------------- control --
     def _toggle_estop(self):
@@ -1278,14 +1555,29 @@ class App(tk.Tk):
     def _control(self, now, dt):
         pad = self.pad
         pad.poll()
-        if pad.js is not None:                      # real controller wins
-            self.keys.clear()
-            ax = pad.axes
-            pressed = set(pad.buttons)
-            self.input_name = pad.name
-        else:                                       # no controller: use the keyboard
+        if pad.changed:                             # a controller was plugged in / unplugged
+            pad.changed = False
+            self._refresh_inputs()
+            self._update_setup_info()
+
+        if self.wizard is not None and self.wizard.done:
+            self._finish_wizard()
+
+        zero_ax = {k: 0.0 for k in AXIS_MAP}
+        if self.wizard is not None:                 # robot control is paused during setup
+            if self.wizard.kind == "controller":
+                self.wizard.tick(pad.raw())
+            ax, pressed = zero_ax, set()
+        elif self.input_mode == "keyboard":
             ax, pressed = self._keyboard_state()
-            self.input_name = "Keyboard (no controller)"
+        elif pad.js is not None:
+            ax, pressed = pad.axes, set(pad.buttons)
+        else:                                       # chosen controller is unplugged: send nothing
+            ax, pressed = zero_ax, set()
+        if self.input_mode == "keyboard":
+            self.input_name = KEYBOARD_LABEL
+        else:
+            self.input_name = pad.name if pad.js is not None else self.input_source + NOT_CONNECTED
         self.input_axes, self.input_buttons = ax, set(pressed)
         new = pressed - self.prev_buttons
         rel = self.prev_buttons - pressed
@@ -1417,6 +1709,17 @@ class App(tk.Tk):
             v = self.input_axes[name]
             bar["value"] = v * 100 if name in ("LT", "RT") else (v + 1) * 50
         self.btn_label.set("Buttons: " + (", ".join(sorted(self.input_buttons)) or "-"))
+
+        if self.wizard is not None:
+            self._update_wizard_ui()
+        raw = self.pad.raw() if self.input_mode == "pad" else None
+        if raw is None:
+            self.raw_var.set("(no controller selected)" if self.input_mode == "keyboard" else "(controller not connected)")
+        else:
+            ax = " ".join("%d:%+.2f" % (i, v) for i, v in enumerate(raw["axes"]))
+            bt = ",".join(str(i) for i, p in enumerate(raw["buttons"]) if p) or "-"
+            hat = ",".join("%d:%s" % (i, h) for i, h in enumerate(raw["hats"]) if h != (0, 0)) or "-"
+            self.raw_var.set("axes  %s\nbuttons held  %s\nd-pad  %s" % (ax, bt, hat))
 
         self._slow_n += 1
         if self._slow_n % 3 == 0:
