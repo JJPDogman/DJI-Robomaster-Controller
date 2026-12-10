@@ -22,8 +22,14 @@ Y                 toggle slow (precision) mode
 Start             toggle EMERGENCY STOP
 Everything else (LB, RB, LS, RS, Back, D-pad) can be mapped to servos in the GUI.
 
-No controller connected? The keyboard takes over automatically
-(click the video area first so the window has focus):
+Choosing your input
+-------------------
+Use the "Input" dropdown at the top to pick a connected controller or the Keyboard.
+Only the selected input drives the robot. The "Input Setup" tab has step-by-step
+wizards that calibrate ANY controller layout (not just Xbox) and rebind keyboard keys.
+Your choices are saved in robomaster_config.json.
+
+Default keyboard layout (click the video area first so the window has focus):
 W / S            drive forward / back      A / D   strafe left / right
 Q / E            rotate left / right
 I / K            arm up / down             L / J   arm out / in
@@ -32,7 +38,6 @@ C                recenter arm              F       toggle slow mode
 Esc              toggle EMERGENCY STOP
 1 2 3 4 5        servo buttons LB RB LS RS Back
 6 7 8 9          servo buttons D-pad Up / Down / Left / Right
-The keyboard is ignored while a controller is connected.
 """
 
 import json
@@ -75,15 +80,73 @@ BINDABLE_BUTTONS = ["LB", "RB", "LS", "RS", "Back", "DPad Up", "DPad Down", "DPa
 SERVO_MODES = ["Toggle A/B", "Hold -> B (release -> A)", "Sweep toward B (hold)", "Sweep toward A (hold)"]
 RESOLUTIONS = ["360p", "540p", "720p"]
 
-# Keyboard fallback (used only when no gamepad is connected).
-# Keys that act like the controller's buttons (value = the button they stand in for):
-KEY_BUTTONS = {
-    "z": "A", "x": "B", "c": "X", "f": "Y", "escape": "Start",
-    "1": "LB", "2": "RB", "3": "LS", "4": "RS", "5": "Back",
-    "6": "DPad Up", "7": "DPad Down", "8": "DPad Left", "9": "DPad Right",
+# ---- input system -------------------------------------------------------------
+# Everything is expressed in "Xbox terms": 4 stick axes, 2 triggers, 14 buttons.
+# A calibrated controller layout / keyboard layout just says which physical input
+# (or key) stands in for each of these.
+KEYBOARD_LABEL = "Keyboard"
+NOT_CONNECTED = " (not connected)"
+STICK_NAMES = ["LX", "LY", "RX", "RY"]
+BUTTON_NAMES = ["A", "B", "X", "Y", "LB", "RB", "Back", "Start", "LS", "RS",
+                "DPad Up", "DPad Down", "DPad Left", "DPad Right"]
+
+# Default keyboard layout: control -> Tk key name (lower-case).
+# "LY-" means "stick pushed up/forward", "LY+" "pushed down/back", etc.
+DEFAULT_KEYMAP = {
+    "LY-": "w", "LY+": "s", "LX-": "a", "LX+": "d", "RX-": "q", "RX+": "e",
+    "RY-": "i", "RY+": "k", "RT": "l", "LT": "j",
+    "A": "z", "B": "x", "X": "c", "Y": "f", "Start": "escape",
+    "LB": "1", "RB": "2", "LS": "3", "RS": "4", "Back": "5",
+    "DPad Up": "6", "DPad Down": "7", "DPad Left": "8", "DPad Right": "9",
 }
-KEY_AXIS_KEYS = set("wasdqeijkl")
-KEYBOARD_KEYS = KEY_AXIS_KEYS | set(KEY_BUTTONS)
+
+# Keyboard wizard steps: (control id, what it does)
+KEYBOARD_STEPS = [
+    ("LY-", "DRIVE FORWARD"), ("LY+", "DRIVE BACKWARD"),
+    ("LX-", "STRAFE LEFT"), ("LX+", "STRAFE RIGHT"),
+    ("RX-", "ROTATE LEFT (counter-clockwise)"), ("RX+", "ROTATE RIGHT (clockwise)"),
+    ("RY-", "ARM UP"), ("RY+", "ARM DOWN"),
+    ("RT", "ARM OUT (extend)"), ("LT", "ARM IN (retract)"),
+    ("A", "GRIPPER OPEN (hold)"), ("B", "GRIPPER CLOSE (hold)"),
+    ("X", "RECENTER ARM"), ("Y", "SLOW MODE on/off"), ("Start", "EMERGENCY STOP on/off"),
+    ("LB", "servo button LB"), ("RB", "servo button RB"), ("LS", "servo button LS"),
+    ("RS", "servo button RS"), ("Back", "servo button Back"),
+    ("DPad Up", "servo button D-pad Up"), ("DPad Down", "servo button D-pad Down"),
+    ("DPad Left", "servo button D-pad Left"), ("DPad Right", "servo button D-pad Right"),
+]
+KEY_LABELS = dict(KEYBOARD_STEPS)
+
+# Controller wizard steps: (control, kind, prompt, what it does)
+#   kind: stick = analog axis, trigger = axis or button, button = button only,
+#         dpad = hat / button / axis, roll = timed range measurement
+CONTROLLER_STEPS = [
+    ("LX", "stick", "Push the LEFT stick all the way to the RIGHT and hold it there.",
+     "Left stick right = strafe right"),
+    ("LY", "stick", "Push the LEFT stick all the way DOWN and hold it there.",
+     "Left stick down = drive backward"),
+    ("RX", "stick", "Push the RIGHT stick all the way to the RIGHT and hold it there.",
+     "Right stick right = rotate clockwise"),
+    ("RY", "stick", "Push the RIGHT stick all the way DOWN and hold it there.",
+     "Right stick down = arm down"),
+    ("*", "roll", "Now roll BOTH sticks slowly around their outer edge, round and round.",
+     "This measures how far each stick really travels"),
+    ("RT", "trigger", "Squeeze the RIGHT trigger (RT) all the way in and hold it.", "RT = arm out"),
+    ("LT", "trigger", "Squeeze the LEFT trigger (LT) all the way in and hold it.", "LT = arm in"),
+    ("A", "button", "Press and hold the A button (bottom face button).", "A = gripper open"),
+    ("B", "button", "Press and hold the B button (right face button).", "B = gripper close"),
+    ("X", "button", "Press and hold the X button (left face button).", "X = recenter arm"),
+    ("Y", "button", "Press and hold the Y button (top face button).", "Y = slow mode"),
+    ("LB", "button", "Press and hold the LEFT bumper (LB, above the left trigger).", "LB = free for a servo"),
+    ("RB", "button", "Press and hold the RIGHT bumper (RB, above the right trigger).", "RB = free for a servo"),
+    ("Back", "button", "Press and hold the BACK / VIEW button (small, left of centre).", "Back = free for a servo"),
+    ("Start", "button", "Press and hold the START / MENU button (small, right of centre).", "Start = emergency stop"),
+    ("LS", "button", "Click the LEFT stick straight down, like a button.", "LS = free for a servo"),
+    ("RS", "button", "Click the RIGHT stick straight down, like a button.", "RS = free for a servo"),
+    ("DPad Up", "dpad", "Press and hold D-pad UP.", "D-pad up = free for a servo"),
+    ("DPad Down", "dpad", "Press and hold D-pad DOWN.", "D-pad down = free for a servo"),
+    ("DPad Left", "dpad", "Press and hold D-pad LEFT.", "D-pad left = free for a servo"),
+    ("DPad Right", "dpad", "Press and hold D-pad RIGHT.", "D-pad right = free for a servo"),
+]
 
 DEFAULT_CFG = {
     "conn_type": "ap",          # ap = PC joined to robot's own wifi, sta = both on a router, rndis = USB
@@ -94,6 +157,11 @@ DEFAULT_CFG = {
     "slow_factor": 0.35,
     "arm_speed": 60.0,          # mm/s
     "grip_power": 50,           # 1-100
+    "input": {
+        "source": None,                     # "Keyboard" or a controller's name (None = first run)
+        "keyboard": dict(DEFAULT_KEYMAP),
+        "pads": {},                         # controller name -> calibrated layout
+    },
     "bindings": [
         {"name": "Servo 1 up", "port": 1, "button": "RB", "mode": SERVO_MODES[2],
          "angle_a": 0, "angle_b": 180, "speed": 90, "min_us": 500, "max_us": 2500},
@@ -110,6 +178,13 @@ def load_config():
             cfg.update(json.load(f))
     except Exception:
         pass
+    inp = cfg.get("input")
+    if not isinstance(inp, dict):
+        inp = {}
+    keymap = dict(DEFAULT_KEYMAP)
+    keymap.update(inp.get("keyboard") or {})
+    cfg["input"] = {"source": inp.get("source"), "keyboard": keymap,
+                    "pads": inp.get("pads") if isinstance(inp.get("pads"), dict) else {}}
     return cfg
 
 
@@ -130,65 +205,448 @@ else:  # Windows / XInput via SDL2
     AXIS_MAP = {"LX": 0, "LY": 1, "RX": 2, "RY": 3, "LT": 4, "RT": 5}
 
 
+def default_pad_mapping():
+    """Standard Xbox-style layout, used until you run the calibration wizard.
+
+    A layout maps each control to a physical input:
+      stick : {"type": "stick", "index", "center", "min", "max", "invert"}
+      axis  : {"type": "axis", "index", "rest", "pressed"}       (triggers, or buttons on an axis)
+      button: {"type": "button", "index"}
+      hat   : {"type": "hat", "index", "dir": [x, y]}            (D-pad)
+    """
+    m = {}
+    for n in STICK_NAMES:
+        m[n] = {"type": "stick", "index": AXIS_MAP[n], "center": 0.0, "min": -1.0, "max": 1.0, "invert": False}
+    for n in ("LT", "RT"):
+        m[n] = {"type": "axis", "index": AXIS_MAP[n], "rest": -1.0, "pressed": 1.0, "auto_rest": True}
+    for n, i in BTN_MAP.items():
+        m[n] = {"type": "button", "index": i}
+    for n, d in (("DPad Up", (0, 1)), ("DPad Down", (0, -1)), ("DPad Left", (-1, 0)), ("DPad Right", (1, 0))):
+        m[n] = {"type": "hat", "index": 0, "dir": list(d)}
+    return m
+
+
 class Gamepad:
+    """Tracks every connected controller and reads the selected one through a layout."""
+
     def __init__(self):
         pygame.display.init()
         pygame.joystick.init()
-        self.js = None
+        self.devices = {}               # instance id -> Joystick (kept alive here)
+        self.js = None                  # the selected controller (None = none selected / unplugged)
         self.name = "No controller"
+        self.mapping = default_pad_mapping()
         self.axes = {k: 0.0 for k in AXIS_MAP}
         self.buttons = set()
-        self._trig_seen = {"LT": False, "RT": False}
-        if pygame.joystick.get_count() > 0:
-            self._open(0)
+        self.changed = False            # set when controllers are plugged in / unplugged
+        self._seen = {}
+        self.scan()
 
-    def _open(self, index):
+    @staticmethod
+    def _iid(js):
         try:
-            self.js = pygame.joystick.Joystick(index)
-            self.name = self.js.get_name()
-            self._trig_seen = {"LT": False, "RT": False}
+            return js.get_instance_id()
         except Exception:
-            self.js = None
-            self.name = "No controller"
+            return js.get_id()
+
+    def scan(self):
+        """(Re)detect connected controllers."""
+        found = {}
+        for i in range(pygame.joystick.get_count()):
+            try:
+                j = pygame.joystick.Joystick(i)
+                found[self._iid(j)] = j
+            except Exception:
+                pass
+        self.devices = found
+        if self.js is not None and self._iid(self.js) not in found:
+            self.js, self.name = None, "No controller"
+        self.changed = True
+
+    def labels(self):
+        """[(label, instance id)] for the dropdown; identical names get '#2', '#3'..."""
+        out, count = [], {}
+        for iid, j in self.devices.items():
+            nm = j.get_name()
+            count[nm] = count.get(nm, 0) + 1
+            out.append((nm if count[nm] == 1 else "%s #%d" % (nm, count[nm]), iid))
+        return out
+
+    def select(self, iid):
+        """Use the controller with this instance id (None = no controller)."""
+        self.js = self.devices.get(iid) if iid is not None else None
+        self.name = self.js.get_name() if self.js is not None else "No controller"
+        self._seen = {}
+        self.axes = {k: 0.0 for k in AXIS_MAP}
+        self.buttons = set()
 
     def poll(self):
         for e in pygame.event.get():
-            if e.type == pygame.JOYDEVICEADDED and self.js is None:
-                self._open(e.device_index)
-            elif e.type == pygame.JOYDEVICEREMOVED and self.js is not None:
+            if e.type == pygame.JOYDEVICEADDED:
                 try:
-                    if e.instance_id == self.js.get_instance_id():
-                        self.js = None
-                        self.name = "No controller"
+                    j = pygame.joystick.Joystick(e.device_index)
+                    self.devices[self._iid(j)] = j
+                    self.changed = True
                 except Exception:
-                    self.js = None
-                    self.name = "No controller"
-        if self.js is None:
-            self.axes = {k: 0.0 for k in AXIS_MAP}
-            self.buttons = set()
-            return
+                    pass
+            elif e.type == pygame.JOYDEVICEREMOVED:
+                self.devices.pop(e.instance_id, None)
+                self.changed = True
+                if self.js is not None and self._iid(self.js) == e.instance_id:
+                    self.js, self.name = None, "No controller"
+        self.read()
+
+    def raw(self):
+        """Unmapped hardware state of the selected controller, or None."""
         js = self.js
-        n_ax = js.get_numaxes()
-        for name, idx in AXIS_MAP.items():
-            v = js.get_axis(idx) if idx < n_ax else 0.0
-            if name in ("LT", "RT"):
-                if v < -0.9:
-                    self._trig_seen[name] = True
-                v = max(0.0, min(1.0, (v + 1) / 2)) if self._trig_seen[name] else 0.0
-            self.axes[name] = v
-        n_btn = js.get_numbuttons()
-        pressed = {n for n, i in BTN_MAP.items() if i < n_btn and js.get_button(i)}
-        if js.get_numhats() > 0:
-            hx, hy = js.get_hat(0)
-            if hy == 1:
-                pressed.add("DPad Up")
-            if hy == -1:
-                pressed.add("DPad Down")
-            if hx == -1:
-                pressed.add("DPad Left")
-            if hx == 1:
-                pressed.add("DPad Right")
-        self.buttons = pressed
+        if js is None:
+            return None
+        try:
+            return {"axes": [js.get_axis(i) for i in range(js.get_numaxes())],
+                    "buttons": [bool(js.get_button(i)) for i in range(js.get_numbuttons())],
+                    "hats": [tuple(js.get_hat(i)) for i in range(js.get_numhats())]}
+        except Exception:
+            return None
+
+    def read(self):
+        """Translate the raw hardware state into Xbox-style axes + buttons."""
+        raw = self.raw()
+        axes = {k: 0.0 for k in AXIS_MAP}
+        buttons = set()
+        if raw is not None:
+            m = self.mapping
+            for n in STICK_NAMES:
+                if n in m:
+                    axes[n] = self._stick(m[n], raw["axes"])
+            for n in ("LT", "RT"):
+                if n in m:
+                    axes[n] = self._trigger(n, m[n], raw)
+            for n in BUTTON_NAMES:
+                e = m.get(n)
+                if e is not None and self._pressed(n, e, raw):
+                    buttons.add(n)
+        self.axes, self.buttons = axes, buttons
+
+    @staticmethod
+    def _stick(e, ax):
+        i = e.get("index", -1)
+        if not 0 <= i < len(ax):
+            return 0.0
+        c = e.get("center", 0.0)
+        hi = max(e.get("max", 1.0) - c, 1e-3)
+        lo = max(c - e.get("min", -1.0), 1e-3)
+        d = ax[i] - c
+        v = d / hi if d >= 0 else d / lo
+        v = max(-1.0, min(1.0, v))
+        return -v if e.get("invert") else v
+
+    def _axis01(self, key, e, ax):
+        """0..1 value of an axis-type input, scaled between its rest and pressed values."""
+        i = e.get("index", -1)
+        if not 0 <= i < len(ax):
+            return 0.0
+        v = ax[i]
+        if e.get("auto_rest"):          # some drivers report 0 until a trigger is first touched
+            if v < -0.9:
+                self._seen[key] = True
+            if not self._seen.get(key):
+                return 0.0
+        rest, pressed = e.get("rest", 0.0), e.get("pressed", 1.0)
+        span = pressed - rest
+        if abs(span) < 1e-3:
+            return 0.0
+        return max(0.0, min(1.0, (v - rest) / span))
+
+    def _trigger(self, name, e, raw):
+        t = e.get("type")
+        if t == "button":
+            i = e.get("index", -1)
+            return 1.0 if 0 <= i < len(raw["buttons"]) and raw["buttons"][i] else 0.0
+        if t == "axis":
+            return self._axis01(name, e, raw["axes"])
+        return 0.0
+
+    def _pressed(self, name, e, raw):
+        t = e.get("type")
+        i = e.get("index", -1)
+        if t == "button":
+            return 0 <= i < len(raw["buttons"]) and raw["buttons"][i]
+        if t == "hat":
+            if not 0 <= i < len(raw["hats"]):
+                return False
+            hx, hy = raw["hats"][i]
+            dx, dy = e.get("dir", [0, 0])
+            return (dx != 0 and hx == dx) or (dy != 0 and hy == dy)
+        if t == "axis":
+            return self._axis01(name, e, raw["axes"]) > 0.5
+        return False
+
+
+# --------------------------------------------------------------------------- #
+# Setup wizards (record which physical input is which control)
+# --------------------------------------------------------------------------- #
+class ControllerWizard:
+    """Walks through every control and records which physical input it is, plus the
+    resting position and true travel of the sticks, so any layout works."""
+    kind = "controller"
+    ROLL_SECS = 5.0
+    SETTLE_MIN = 2.5            # seconds you get to wiggle everything before the rest position is read
+
+    def __init__(self, name, current_mapping):
+        self.name = name
+        self.mapping = json.loads(json.dumps(current_mapping))
+        self.steps = CONTROLLER_STEPS
+        self.i = -1             # -1 = measuring the resting position
+        self.state = "rest"     # rest -> wait -> hold -> (next step) ... roll
+        self.t0 = time.time()
+        self.t_roll = 0.0
+        self.hist = []
+        self.rest = []
+        self.cand = None        # (type, index, extra) currently being held
+        self.ext = 0.0
+        self.used = {}          # identity -> control name (stops one input being used twice)
+        self.mm = {}
+        self.msg = ""
+        self.done = False
+
+    # ---- helpers
+    @staticmethod
+    def _ident(kind, cand):
+        typ, idx, extra = cand
+        if typ == "axis":
+            return ("axis", idx) if kind == "stick" else ("axis", idx, extra)
+        if typ == "button":
+            return ("button", idx)
+        return ("hat", idx, tuple(extra))
+
+    def _conflict(self, ident):
+        for u, owner in self.used.items():
+            if u == ident:
+                return owner
+            if u[0] == "axis" and ident[0] == "axis" and u[1] == ident[1] and (len(u) == 2 or len(ident) == 2):
+                return owner
+        return None
+
+    def _stable(self):
+        if any(any(h["buttons"]) for h in self.hist):
+            return False
+        for i in range(len(self.hist[0]["axes"])):
+            vals = [h["axes"][i] for h in self.hist if i < len(h["axes"])]
+            if vals and max(vals) - min(vals) > 0.06:
+                return False
+        return True
+
+    def _find(self, raw, kind):
+        """Look for the input the user is operating. Returns (candidate, blocked_by)."""
+        axis_c, btn_c, hat_c = [], [], []
+        if kind in ("stick", "trigger", "dpad"):
+            for i, v in enumerate(raw["axes"]):
+                if i < len(self.rest):
+                    d = v - self.rest[i]
+                    if abs(d) > 0.5:
+                        axis_c.append((abs(d), ("axis", i, 1 if d > 0 else -1)))
+        if kind in ("trigger", "button", "dpad"):
+            btn_c = [(1.0, ("button", i, 0)) for i, p in enumerate(raw["buttons"]) if p]
+        if kind == "dpad":
+            hat_c = [(1.0, ("hat", h, (x, y))) for h, (x, y) in enumerate(raw["hats"]) if (x == 0) != (y == 0)]
+        order = {"stick": [axis_c], "trigger": [axis_c, btn_c], "button": [btn_c],
+                 "dpad": [hat_c, btn_c, axis_c]}[kind]
+        blocked = None
+        for group in order:
+            for _, cand in sorted(group, key=lambda t: -t[0]):
+                owner = self._conflict(self._ident(kind, cand))
+                if owner is None:
+                    return cand, None
+                blocked = owner
+        return None, blocked
+
+    def _track(self, raw):
+        """Follow the held input; True once it has been released."""
+        typ, idx, _ = self.cand
+        if typ == "axis":
+            if idx >= len(raw["axes"]):
+                return True
+            v = raw["axes"][idx]
+            if abs(v - self.rest[idx]) > abs(self.ext - self.rest[idx]):
+                self.ext = v
+            return abs(v - self.rest[idx]) < 0.3
+        if typ == "button":
+            return not (idx < len(raw["buttons"]) and raw["buttons"][idx])
+        h = raw["hats"][idx] if idx < len(raw["hats"]) else (0, 0)
+        return tuple(h) == (0, 0)
+
+    def _advance(self):
+        self.i += 1
+        self.msg = ""
+        self.cand = None
+        if self.i >= len(self.steps):
+            self.done = True
+        elif self.steps[self.i][1] == "roll":
+            self.state, self.t_roll, self.mm = "roll", time.time(), {}
+        else:
+            self.state = "wait"
+
+    def _finish_step(self):
+        name, kind = self.steps[self.i][0], self.steps[self.i][1]
+        typ, idx, extra = self.cand
+        self.used = {k: v for k, v in self.used.items() if v != name}    # redoing a step frees its old input
+        self.used[self._ident(kind, self.cand)] = name
+        if typ == "axis" and kind == "stick":
+            entry = {"type": "stick", "index": idx, "center": self.rest[idx],
+                     "min": -1.0, "max": 1.0, "invert": extra < 0}
+        elif typ == "axis":
+            entry = {"type": "axis", "index": idx, "rest": self.rest[idx], "pressed": self.ext}
+        elif typ == "button":
+            entry = {"type": "button", "index": idx}
+        else:
+            entry = {"type": "hat", "index": idx, "dir": list(extra)}
+        self.mapping[name] = entry
+        self._advance()
+
+    # ---- driven by the app
+    def tick(self, raw):
+        if raw is None:
+            self.msg = "Can't see the controller - is it still connected?"
+            return
+        now = time.time()
+        if self.state == "rest":
+            self.msg = ""
+            self.hist.append(raw)
+            del self.hist[:-30]
+            if now - self.t0 >= self.SETTLE_MIN and len(self.hist) >= 30 and self._stable():
+                self.rest = list(raw["axes"])
+                self.i, self.state = 0, "wait"
+            return
+        if self.done:
+            return
+        kind = self.steps[self.i][1]
+        if self.state == "wait":
+            cand, blocked = self._find(raw, kind)
+            if cand is not None:
+                self.cand = cand
+                self.ext = self.rest[cand[1]] if cand[0] == "axis" else 0.0
+                self.state, self.msg = "hold", "Got it - now let go."
+            elif blocked:
+                self.msg = "That input is already used for %s. Use a different one (or press Skip)." % blocked
+            else:
+                self.msg = ""
+        elif self.state == "hold":
+            if self._track(raw):
+                self._finish_step()
+        elif self.state == "roll":
+            for n in STICK_NAMES:
+                e = self.mapping.get(n)
+                if e and e.get("type") == "stick" and e["index"] < len(raw["axes"]):
+                    v = raw["axes"][e["index"]]
+                    lo, hi = self.mm.get(n, (v, v))
+                    self.mm[n] = (min(lo, v), max(hi, v))
+            if now - self.t_roll >= self.ROLL_SECS:
+                bad = []
+                for n, (lo, hi) in self.mm.items():
+                    e = self.mapping[n]
+                    c = e["center"]
+                    if hi - c > 0.2 and c - lo > 0.2:
+                        e["min"] = c + (lo - c) * 0.97      # tiny margin so a full push reads 100%
+                        e["max"] = c + (hi - c) * 0.97
+                    else:
+                        bad.append(n)
+                self._advance()
+                if bad:
+                    self.msg = "Couldn't measure the full range of " + ", ".join(bad) + " - used the standard range."
+
+    def skip(self):
+        if self.state == "rest":
+            if self.hist:
+                self.rest = list(self.hist[-1]["axes"])
+                self.i, self.state = 0, "wait"
+            return
+        if not self.done:
+            self._advance()
+
+    def back(self):
+        if self.state == "rest" or self.i <= 0:
+            return
+        self.i -= 1
+        self.cand, self.msg = None, ""
+        if self.steps[self.i][1] == "roll":
+            self.state, self.t_roll, self.mm = "roll", time.time(), {}
+        else:
+            self.state = "wait"
+
+    def view(self):
+        """(title, prompt, status text, progress 0..1) for the wizard panel."""
+        total = len(self.steps)
+        if self.state == "rest":
+            left = max(0.0, self.SETTLE_MIN - (time.time() - self.t0))
+            status = self.msg or ("Measuring the resting position... %s" % ("%.0fs" % left if left > 0.5 else "hold still"))
+            return ("Getting ready",
+                    "Wiggle both sticks and squeeze both triggers once, then let go of everything and keep still.",
+                    status, 0.0)
+        step = self.steps[min(self.i, total - 1)]
+        title = "Step %d of %d" % (self.i + 1, total)
+        if self.state == "roll":
+            left = max(0.0, self.ROLL_SECS - (time.time() - self.t_roll))
+            status = "%s\nKeep rolling... %.0fs left" % (step[3], left)
+        else:
+            status = step[3] + ("\n" + self.msg if self.msg else "\nWaiting for you...")
+        return title, step[2], status, self.i / float(total)
+
+
+class KeyboardWizard:
+    """Asks for a key for each control, one at a time."""
+    kind = "keyboard"
+
+    def __init__(self, current_map):
+        self.old = dict(current_map)
+        self.new = {}
+        self.steps = KEYBOARD_STEPS
+        self.i = 0
+        self.msg = ""
+        self.done = False
+
+    def on_key(self, key):
+        """key = lower-case Tk key name of the key just pressed."""
+        if self.done or not key:
+            return
+        sid = self.steps[self.i][0]
+        for other, k in self.new.items():
+            if k == key and other != sid:
+                self.msg = "'%s' is already used for %s. Press a different key." % (key, KEY_LABELS.get(other, other))
+                return
+        self.new[sid] = key
+        self.skip()
+
+    def skip(self):
+        self.msg = ""
+        self.i += 1
+        if self.i >= len(self.steps):
+            self.done = True
+
+    def back(self):
+        if self.i > 0 and not self.done:
+            self.i -= 1
+            self.new.pop(self.steps[self.i][0], None)
+            self.msg = ""
+
+    def result(self):
+        """New layout; controls you skipped keep their old key unless it is now taken."""
+        out = dict(self.new)
+        taken = set(out.values())
+        for sid, _ in self.steps:
+            if sid not in out:
+                k = self.old.get(sid)
+                if k and k not in taken:
+                    out[sid] = k
+                    taken.add(k)
+        return out
+
+    def view(self):
+        total = len(self.steps)
+        sid, label = self.steps[self.i]
+        cur = self.old.get(sid)
+        status = "Currently: %s" % (cur if cur else "(none)")
+        status += "\n" + (self.msg if self.msg else "Waiting for a key press...")
+        return "Step %d of %d" % (self.i + 1, total), "Press the key for: " + label, status, self.i / float(total)
 
 
 # --------------------------------------------------------------------------- #
