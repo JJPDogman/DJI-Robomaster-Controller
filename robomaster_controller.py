@@ -21,6 +21,18 @@ X                 recenter arm
 Y                 toggle slow (precision) mode
 Start             toggle EMERGENCY STOP
 Everything else (LB, RB, LS, RS, Back, D-pad) can be mapped to servos in the GUI.
+
+No controller connected? The keyboard takes over automatically
+(click the video area first so the window has focus):
+W / S            drive forward / back      A / D   strafe left / right
+Q / E            rotate left / right
+I / K            arm up / down             L / J   arm out / in
+Z (hold)         gripper open              X (hold) gripper close
+C                recenter arm              F       toggle slow mode
+Esc              toggle EMERGENCY STOP
+1 2 3 4 5        servo buttons LB RB LS RS Back
+6 7 8 9          servo buttons D-pad Up / Down / Left / Right
+The keyboard is ignored while a controller is connected.
 """
 
 import json
@@ -62,6 +74,16 @@ RESERVED_BUTTONS = {"A", "B", "X", "Y", "Start"}
 BINDABLE_BUTTONS = ["LB", "RB", "LS", "RS", "Back", "DPad Up", "DPad Down", "DPad Left", "DPad Right"]
 SERVO_MODES = ["Toggle A/B", "Hold -> B (release -> A)", "Sweep toward B (hold)", "Sweep toward A (hold)"]
 RESOLUTIONS = ["360p", "540p", "720p"]
+
+# Keyboard fallback (used only when no gamepad is connected).
+# Keys that act like the controller's buttons (value = the button they stand in for):
+KEY_BUTTONS = {
+    "z": "A", "x": "B", "c": "X", "f": "Y", "escape": "Start",
+    "1": "LB", "2": "RB", "3": "LS", "4": "RS", "5": "Back",
+    "6": "DPad Up", "7": "DPad Down", "8": "DPad Left", "9": "DPad Right",
+}
+KEY_AXIS_KEYS = set("wasdqeijkl")
+KEYBOARD_KEYS = KEY_AXIS_KEYS | set(KEY_BUTTONS)
 
 DEFAULT_CFG = {
     "conn_type": "ap",          # ap = PC joined to robot's own wifi, sta = both on a router, rndis = USB
@@ -276,6 +298,11 @@ class App(tk.Tk):
         self.grip_state = None
         self.drive_was_nonzero = False
         self.cmd = {"vx": 0.0, "vy": 0.0, "wz": 0.0, "arm_dx": 0.0, "arm_dy": 0.0}
+        self.keys = set()          # keyboard keys currently held
+        self._key_jobs = {}        # pending key-release debounce timers
+        self.input_axes = {k: 0.0 for k in AXIS_MAP}
+        self.input_buttons = set()
+        self.input_name = "Keyboard (no controller)"
 
         self.telemetry = {}
         self.tlock = threading.Lock()
@@ -297,6 +324,12 @@ class App(tk.Tk):
             self.log("The GUI still runs so you can test the controller. pip install robomaster")
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.bind("<KeyPress>", self._on_key_press)
+        self.bind("<KeyRelease>", self._on_key_release)
+        self.bind("<FocusOut>", self._on_focus_out)
+        self.canvas.bind("<Button-1>", lambda e: self.focus_set())
+        self._wire_focus(self)
+        self.focus_set()
         self.after(50, self._control_tick)
         self.after(33, self._video_tick)
         self.after(100, self._slow_tick)
@@ -400,7 +433,13 @@ class App(tk.Tk):
             "X: recenter arm           Y: toggle slow mode\n"
             "Start: emergency stop on/off\n\n"
             "LB, RB, LS, RS, Back and the D-pad are free for servo\n"
-            "mappings (Servos tab)."
+            "mappings (Servos tab).\n\n"
+            "No controller? The keyboard works automatically:\n"
+            "W/S drive, A/D strafe, Q/E rotate, I/K arm up/down,\n"
+            "L/J arm out/in, Z open, X close, C recenter, F slow,\n"
+            "Esc e-stop. Servo buttons: 1 LB, 2 RB, 3 LS, 4 RS,\n"
+            "5 Back, 6-9 D-pad up/down/left/right.\n"
+            "Click the video area first so the window has focus."
         )
         ttk.Label(f, text=help_txt, justify="left").grid(row=5, column=0, columnspan=3, sticky="w", pady=14)
         ttk.Button(f, text="Save settings", command=self.save_config).grid(row=6, column=0, sticky="w")
@@ -670,6 +709,86 @@ class App(tk.Tk):
                 pass
 
     # ------------------------------------------------------------- control --
+    # ---------------------------------------------------- keyboard fallback --
+    def _wire_focus(self, widget):
+        """Hand keyboard focus back to the window after editing a text box or
+        picking from a dropdown, so the drive keys keep working."""
+        for c in widget.winfo_children():
+            if isinstance(c, tk.Entry):
+                c.bind("<Return>", lambda e: self.focus_set())
+            if isinstance(c, ttk.Combobox):
+                c.bind("<<ComboboxSelected>>", lambda e: self.after_idle(self.focus_set))
+            self._wire_focus(c)
+
+    def _typing_in_widget(self):
+        """True while the user is typing in an editable text box (ignore drive keys)."""
+        try:
+            w = self.focus_get()
+        except Exception:
+            return False
+        if isinstance(w, tk.Entry):
+            try:
+                return str(w.cget("state")) == "normal"
+            except tk.TclError:
+                return True
+        return False
+
+    def _on_key_press(self, e):
+        k = e.keysym.lower()
+        job = self._key_jobs.pop(k, None)
+        if job is not None:
+            self.after_cancel(job)
+        if k in KEYBOARD_KEYS and not self._typing_in_widget():
+            self.keys.add(k)
+
+    def _on_key_release(self, e):
+        k = e.keysym.lower()
+        if k not in KEYBOARD_KEYS:
+            return
+        # Debounce: X11 key auto-repeat sends release+press pairs while a key is held.
+        job = self._key_jobs.pop(k, None)
+        if job is not None:
+            self.after_cancel(job)
+        self._key_jobs[k] = self.after(40, lambda k=k: self._drop_key(k))
+
+    def _drop_key(self, k):
+        self._key_jobs.pop(k, None)
+        self.keys.discard(k)
+
+    def _on_focus_out(self, _e):
+        # If the whole app lost focus, release every key so the robot stops.
+        def check():
+            try:
+                if self.focus_displayof() is None:
+                    self.keys.clear()
+            except Exception:
+                self.keys.clear()
+        self.after(20, check)
+
+    def _keyboard_state(self):
+        """Turn held keys into the same axes/buttons a gamepad would report."""
+        k = self.keys
+
+        def axis(pos, neg):
+            return (1.0 if pos in k else 0.0) - (1.0 if neg in k else 0.0)
+
+        ax = {name: 0.0 for name in AXIS_MAP}
+        lx, ly = axis("d", "a"), axis("s", "w")      # LY is -1 when pushed up (forward)
+        if lx and ly:
+            # Keep diagonals from being 41% faster. The value is chosen so that after the
+            # 0.12 stick deadzone is applied the combined speed is exactly the maximum.
+            diag = 0.12 + (1 - 0.12) * 0.7071
+            lx *= diag
+            ly *= diag
+        ax["LX"], ax["LY"] = lx, ly
+        ax["RX"] = axis("e", "q")
+        ax["RY"] = axis("k", "i")                     # I = stick up = arm up
+        ax["RT"] = 1.0 if "l" in k else 0.0           # arm out
+        ax["LT"] = 1.0 if "j" in k else 0.0           # arm in
+        buttons = {btn for key, btn in KEY_BUTTONS.items() if key in k}
+        return ax, buttons
+
+    # ------------------------------------------------------------- control --
     def _toggle_estop(self):
         self.estop = not self.estop
         if self.estop:
@@ -701,11 +820,18 @@ class App(tk.Tk):
     def _control(self, now, dt):
         pad = self.pad
         pad.poll()
-        pressed = set(pad.buttons)
+        if pad.js is not None:                      # real controller wins
+            self.keys.clear()
+            ax = pad.axes
+            pressed = set(pad.buttons)
+            self.input_name = pad.name
+        else:                                       # no controller: use the keyboard
+            ax, pressed = self._keyboard_state()
+            self.input_name = "Keyboard (no controller)"
+        self.input_axes, self.input_buttons = ax, set(pressed)
         new = pressed - self.prev_buttons
         rel = self.prev_buttons - pressed
         self.prev_buttons = pressed
-        ax = pad.axes
         live = self.connected and self.ep is not None
         scale = self.cfg["slow_factor"] if self.slow else 1.0
 
@@ -830,9 +956,9 @@ class App(tk.Tk):
 
         # controller view (every tick)
         for name, bar in self.axis_bars.items():
-            v = self.pad.axes[name]
+            v = self.input_axes[name]
             bar["value"] = v * 100 if name in ("LT", "RT") else (v + 1) * 50
-        self.btn_label.set("Buttons: " + (", ".join(sorted(self.pad.buttons)) or "-"))
+        self.btn_label.set("Buttons: " + (", ".join(sorted(self.input_buttons)) or "-"))
 
         self._slow_n += 1
         if self._slow_n % 3 == 0:
@@ -865,7 +991,7 @@ class App(tk.Tk):
         sv["Arm command"].set(f"dx {c['arm_dx']:+.1f}  dy {c['arm_dy']:+.1f} mm")
         sv["Mode"].set("E-STOP" if self.estop else ("SLOW" if self.slow else "NORMAL"))
         sv["Uptime"].set(f"{int(time.time() - self._connect_time)} s" if self.connected and self._connect_time else "-")
-        sv["Controller"].set(self.pad.name)
+        sv["Controller"].set(self.input_name)
 
     # ---------------------------------------------------------------- close --
     def _on_close(self):
