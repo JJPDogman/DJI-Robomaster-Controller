@@ -1,10 +1,10 @@
-#!/usr/bin/env python3
+##!/usr/bin/env python3
 """
 RoboMaster EP Controller
 ========================
 Wireless Xbox-controller driving + arm/gripper control, live camera feed,
-live telemetry, and a GUI for mapping controller buttons to hobby servos
-plugged into the robot's PWM ports.
+live telemetry, PWM servo mapping, and an Autonomous Coding tab
+(Python + simple blocks, exact-distance moves, save/load scripts).
 
 Install:   pip install robomaster opencv-python pillow pygame
 Run:       python robomaster_controller.py
@@ -50,7 +50,7 @@ import time
 from dataclasses import dataclass, asdict
 
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, simpledialog
 
 import cv2
 from PIL import Image, ImageTk
@@ -75,6 +75,8 @@ if getattr(sys, "frozen", False):
 else:
     _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(_APP_DIR, "robomaster_config.json")
+SCRIPTS_DIR = os.path.join(_APP_DIR, "scripts")
+os.makedirs(SCRIPTS_DIR, exist_ok=True)
 
 RESERVED_BUTTONS = {"A", "B", "X", "Y", "Start"}
 BINDABLE_BUTTONS = ["LB", "RB", "LS", "RS", "Back", "DPad Up", "DPad Down", "DPad Left", "DPad Right"]
@@ -793,6 +795,13 @@ class App(tk.Tk):
         self._slow_n = 0
         self._connect_time = None
 
+        # --- autonomous coding ---
+        self.auto_running = False
+        self.auto_thread = None
+        self.auto_stop_event = threading.Event()
+        self.auto_trigger_button = tk.StringVar(value="RB")  # button that toggles autonomous
+        self.current_script_name = tk.StringVar(value="")
+
         self._build_ui()
         self._init_input_source()
         if SDK_ERROR:
@@ -860,6 +869,7 @@ class App(tk.Tk):
         self._build_controls_tab(right)
         self._build_servo_tab(right)
         self._build_input_tab(right)
+        self._build_coding_tab(right)
 
     def _build_status_tab(self, nb):
         f = ttk.Frame(nb, padding=8)
@@ -1669,6 +1679,334 @@ class App(tk.Tk):
                   font=("Consolas", 8)).pack(anchor="w")
         self._update_wizard_ui()
 
+    # ---------------------------------------------------------------- coding tab --
+    def _build_coding_tab(self, nb):
+        f = ttk.Frame(nb, padding=6)
+        nb.add(f, text="Coding")
+
+        # Top bar: script management + run controls
+        top = ttk.Frame(f)
+        top.pack(fill="x", pady=(0, 6))
+        ttk.Label(top, text="Script:").pack(side="left")
+        self.script_combo = ttk.Combobox(top, textvariable=self.current_script_name, width=20)
+        self.script_combo.pack(side="left", padx=4)
+        self.script_combo.bind("<<ComboboxSelected>>", self._load_selected_script)
+        ttk.Button(top, text="New", command=self._new_script, width=6).pack(side="left", padx=2)
+        ttk.Button(top, text="Save", command=self._save_script, width=6).pack(side="left", padx=2)
+        ttk.Button(top, text="Delete", command=self._delete_script, width=7).pack(side="left", padx=2)
+        ttk.Button(top, text="Refresh", command=self._refresh_scripts, width=7).pack(side="left", padx=2)
+
+        ttk.Label(top, text="  Trigger btn:").pack(side="left", padx=(12, 0))
+        ttk.Combobox(top, textvariable=self.auto_trigger_button, values=BINDABLE_BUTTONS,
+                     width=10, state="readonly").pack(side="left", padx=4)
+
+        self.btn_run = ttk.Button(top, text="Run", command=self._run_autonomous, width=6)
+        self.btn_run.pack(side="right", padx=2)
+        self.btn_stop = ttk.Button(top, text="Stop", command=self._stop_autonomous, width=6, state="disabled")
+        self.btn_stop.pack(side="right", padx=2)
+        self.auto_status = tk.StringVar(value="Idle")
+        ttk.Label(top, textvariable=self.auto_status, font=("TkDefaultFont", 9, "bold")).pack(side="right", padx=8)
+
+        # Notebook for Python vs Blocks
+        self.code_nb = ttk.Notebook(f)
+        self.code_nb.pack(fill="both", expand=True)
+
+        # --- Python tab ---
+        pyf = ttk.Frame(self.code_nb, padding=4)
+        self.code_nb.add(pyf, text="Python")
+        help_txt = ("Available functions (exact distances use chassis.move):\n"
+                    "  move(x=0, y=0, z=0)          # meters forward/right, degrees CCW\n"
+                    "  drive(x=0, y=0, z=0, t=1)    # speed for t seconds then stop\n"
+                    "  arm(x=0, y=0)                # relative arm mm\n"
+                    "  gripper_open(power=50) / gripper_close(power=50)\n"
+                    "  wait(seconds)\n"
+                    "  print(...) goes to the log\n"
+                    "Use stop() or the Stop button / trigger button to halt.")
+        ttk.Label(pyf, text=help_txt, justify="left", font=("Consolas", 8), foreground="#444").pack(anchor="w")
+        self.code_text = tk.Text(pyf, wrap="none", font=("Consolas", 10), undo=True)
+        self.code_text.pack(fill="both", expand=True, pady=4)
+        self.code_text.insert("1.0", "# Example: square path\nmove(0.5)\nwait(0.2)\nmove(z=90)\nwait(0.2)\nmove(0.5)\nwait(0.2)\nmove(z=90)\n")
+
+        # --- Blocks tab ---
+        bf = ttk.Frame(self.code_nb, padding=4)
+        self.code_nb.add(bf, text="Blocks")
+        ttk.Label(bf, text="Build a sequence of actions (exact distances supported). Generates Python.",
+                  justify="left").pack(anchor="w")
+        self.blocks_list = tk.Listbox(bf, height=10, font=("Consolas", 9))
+        self.blocks_list.pack(fill="both", expand=True, pady=4)
+        br = ttk.Frame(bf)
+        br.pack(fill="x")
+        ttk.Button(br, text="Add Move", command=lambda: self._add_block("move")).pack(side="left", padx=2)
+        ttk.Button(br, text="Add Turn", command=lambda: self._add_block("turn")).pack(side="left", padx=2)
+        ttk.Button(br, text="Add Wait", command=lambda: self._add_block("wait")).pack(side="left", padx=2)
+        ttk.Button(br, text="Add Arm", command=lambda: self._add_block("arm")).pack(side="left", padx=2)
+        ttk.Button(br, text="Add Gripper", command=lambda: self._add_block("grip")).pack(side="left", padx=2)
+        ttk.Button(br, text="Remove", command=self._remove_block).pack(side="left", padx=8)
+        ttk.Button(br, text="Clear", command=self._clear_blocks).pack(side="left", padx=2)
+        ttk.Button(br, text="Generate Python →", command=self._blocks_to_python).pack(side="right", padx=2)
+
+        self.blocks = []  # list of dicts
+        self._refresh_scripts()
+
+    def _refresh_scripts(self):
+        try:
+            files = [f[:-3] for f in os.listdir(SCRIPTS_DIR) if f.endswith(".py")]
+            files.sort()
+            self.script_combo["values"] = files
+        except Exception:
+            self.script_combo["values"] = []
+
+    def _new_script(self):
+        name = tk.simpledialog.askstring("New script", "Script name (no .py):")
+        if not name:
+            return
+        name = "".join(c for c in name if c.isalnum() or c in "_-")
+        if not name:
+            return
+        self.current_script_name.set(name)
+        self.code_text.delete("1.0", "end")
+        self.code_text.insert("1.0", f"# {name}\n")
+        self.blocks.clear()
+        self._refresh_blocks_list()
+
+    def _save_script(self):
+        name = self.current_script_name.get().strip()
+        if not name:
+            messagebox.showwarning("Save", "Give the script a name first (use New or type in the box).")
+            return
+        name = "".join(c for c in name if c.isalnum() or c in "_-")
+        path = os.path.join(SCRIPTS_DIR, name + ".py")
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self.code_text.get("1.0", "end-1c"))
+            self.log(f"Saved script: {name}.py")
+            self._refresh_scripts()
+            self.current_script_name.set(name)
+        except Exception as e:
+            messagebox.showerror("Save failed", str(e))
+
+    def _load_selected_script(self, event=None):
+        name = self.current_script_name.get()
+        if not name:
+            return
+        path = os.path.join(SCRIPTS_DIR, name + ".py")
+        if not os.path.exists(path):
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                code = f.read()
+            self.code_text.delete("1.0", "end")
+            self.code_text.insert("1.0", code)
+            self.log(f"Loaded {name}.py")
+        except Exception as e:
+            messagebox.showerror("Load failed", str(e))
+
+    def _delete_script(self):
+        name = self.current_script_name.get().strip()
+        if not name:
+            return
+        if not messagebox.askyesno("Delete", f"Delete script '{name}'?"):
+            return
+        path = os.path.join(SCRIPTS_DIR, name + ".py")
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+            self.log(f"Deleted {name}.py")
+            self.current_script_name.set("")
+            self._refresh_scripts()
+        except Exception as e:
+            messagebox.showerror("Delete failed", str(e))
+
+    # ----- blocks -----
+    def _add_block(self, kind):
+        if kind == "move":
+            self.blocks.append({"type": "move", "x": 0.5, "y": 0.0, "z": 0.0})
+        elif kind == "turn":
+            self.blocks.append({"type": "turn", "z": 90.0})
+        elif kind == "wait":
+            self.blocks.append({"type": "wait", "t": 1.0})
+        elif kind == "arm":
+            self.blocks.append({"type": "arm", "x": 0, "y": 20})
+        elif kind == "grip":
+            self.blocks.append({"type": "grip", "action": "open"})
+        self._refresh_blocks_list()
+
+    def _remove_block(self):
+        sel = self.blocks_list.curselection()
+        if sel:
+            del self.blocks[sel[0]]
+            self._refresh_blocks_list()
+
+    def _clear_blocks(self):
+        self.blocks.clear()
+        self._refresh_blocks_list()
+
+    def _refresh_blocks_list(self):
+        self.blocks_list.delete(0, "end")
+        for i, b in enumerate(self.blocks):
+            if b["type"] == "move":
+                self.blocks_list.insert("end", f"{i+1}. Move x={b['x']:.2f}m y={b['y']:.2f}m z={b['z']:.0f}°")
+            elif b["type"] == "turn":
+                self.blocks_list.insert("end", f"{i+1}. Turn {b['z']:.0f}°")
+            elif b["type"] == "wait":
+                self.blocks_list.insert("end", f"{i+1}. Wait {b['t']:.1f}s")
+            elif b["type"] == "arm":
+                self.blocks_list.insert("end", f"{i+1}. Arm x={b['x']} y={b['y']} mm")
+            elif b["type"] == "grip":
+                self.blocks_list.insert("end", f"{i+1}. Gripper {b['action']}")
+
+    def _blocks_to_python(self):
+        lines = ["# Generated from blocks"]
+        for b in self.blocks:
+            if b["type"] == "move":
+                lines.append(f"move(x={b['x']}, y={b['y']}, z={b['z']})")
+            elif b["type"] == "turn":
+                lines.append(f"move(z={b['z']})")
+            elif b["type"] == "wait":
+                lines.append(f"wait({b['t']})")
+            elif b["type"] == "arm":
+                lines.append(f"arm(x={b['x']}, y={b['y']})")
+            elif b["type"] == "grip":
+                if b["action"] == "open":
+                    lines.append("gripper_open()")
+                else:
+                    lines.append("gripper_close()")
+        code = "\n".join(lines) + "\n"
+        self.code_text.delete("1.0", "end")
+        self.code_text.insert("1.0", code)
+        self.code_nb.select(0)  # switch to Python tab
+        self.log("Generated Python from blocks")
+
+    # ----- run / stop autonomous -----
+    def _run_autonomous(self):
+        if not self.connected or self.ep is None:
+            messagebox.showwarning("Not connected", "Connect to the RoboMaster first.")
+            return
+        if self.auto_running:
+            return
+        code = self.code_text.get("1.0", "end-1c")
+        if not code.strip():
+            messagebox.showwarning("Empty", "No code to run.")
+            return
+        self.auto_stop_event.clear()
+        self.auto_running = True
+        self.auto_status.set("Running")
+        self.btn_run.config(state="disabled")
+        self.btn_stop.config(state="normal")
+        self.auto_thread = threading.Thread(target=self._autonomous_worker, args=(code,), daemon=True)
+        self.auto_thread.start()
+        self.log("Autonomous started")
+
+    def _stop_autonomous(self):
+        if not self.auto_running:
+            return
+        self.auto_stop_event.set()
+        self.auto_status.set("Stopping...")
+        # also force a stop on the robot
+        ep = self.ep
+        if ep is not None:
+            try:
+                ep.chassis.drive_speed(x=0, y=0, z=0)
+            except Exception:
+                pass
+
+    def _autonomous_worker(self, code):
+        """Run user code in a restricted environment with robot helpers."""
+        ep = self.ep
+        stop = self.auto_stop_event
+
+        def check_stop():
+            if stop.is_set() or not self.auto_running:
+                raise SystemExit("stopped")
+
+        def move(x=0.0, y=0.0, z=0.0):
+            check_stop()
+            if ep is None:
+                return
+            # exact distance / angle
+            try:
+                ep.chassis.move(x=float(x), y=float(y), z=float(z), xy_speed=0.5, z_speed=45)
+            except Exception as e:
+                self.log(f"move error: {e}")
+
+        def drive(x=0.0, y=0.0, z=0.0, t=1.0):
+            check_stop()
+            if ep is None:
+                return
+            try:
+                ep.chassis.drive_speed(x=float(x), y=float(y), z=float(z))
+                end = time.time() + float(t)
+                while time.time() < end:
+                    check_stop()
+                    time.sleep(0.05)
+                ep.chassis.drive_speed(x=0, y=0, z=0)
+            except Exception as e:
+                self.log(f"drive error: {e}")
+
+        def arm(x=0, y=0):
+            check_stop()
+            if ep is None:
+                return
+            try:
+                ep.robotic_arm.move(x=int(x), y=int(y))
+            except Exception as e:
+                self.log(f"arm error: {e}")
+
+        def gripper_open(power=50):
+            check_stop()
+            if ep is None:
+                return
+            try:
+                ep.gripper.open(power=int(power))
+            except Exception:
+                pass
+
+        def gripper_close(power=50):
+            check_stop()
+            if ep is None:
+                return
+            try:
+                ep.gripper.close(power=int(power))
+            except Exception:
+                pass
+
+        def wait(seconds):
+            end = time.time() + float(seconds)
+            while time.time() < end:
+                check_stop()
+                time.sleep(0.05)
+
+        def log_print(*a, **k):
+            self.log(" ".join(str(x) for x in a))
+
+        env = {
+            "move": move, "drive": drive, "arm": arm,
+            "gripper_open": gripper_open, "gripper_close": gripper_close,
+            "wait": wait, "print": log_print,
+            "stop": lambda: stop.set(),
+        }
+        try:
+            exec(code, {"__builtins__": {}}, env)  # restricted builtins
+        except SystemExit:
+            self.log("Autonomous stopped by user")
+        except Exception as e:
+            self.log(f"Autonomous error: {e!r}")
+        finally:
+            # always stop the robot
+            try:
+                if ep is not None:
+                    ep.chassis.drive_speed(x=0, y=0, z=0)
+            except Exception:
+                pass
+            self.auto_running = False
+            self.ui_q.put(("auto_done", None))
+
+    def _on_auto_done(self):
+        self.auto_status.set("Idle")
+        self.btn_run.config(state="normal")
+        self.btn_stop.config(state="disabled")
+        self.auto_running = False
+
     # ------------------------------------------------------------- control --
     def _toggle_estop(self):
         self.estop = not self.estop
@@ -1739,6 +2077,14 @@ class App(tk.Tk):
         live = self.connected and self.ep is not None
         scale = self.cfg["slow_factor"] if self.slow else 1.0
 
+        # Autonomous trigger button (toggle run/stop)
+        trigger = self.auto_trigger_button.get()
+        if trigger and trigger in new and live:
+            if self.auto_running:
+                self._stop_autonomous()
+            else:
+                self._run_autonomous()
+
         if self.learning:
             cand = [b for b in sorted(new) if b in BINDABLE_BUTTONS]
             if cand:
@@ -1785,14 +2131,14 @@ class App(tk.Tk):
         vx = -deadzone(ax["LY"]) * self.cfg["max_speed"] * scale
         vy = deadzone(ax["LX"]) * self.cfg["max_speed"] * scale
         wz = deadzone(ax["RX"]) * self.cfg["max_rot"] * scale
-        if self.estop:
+        if self.estop or self.auto_running:
             vx = vy = wz = 0.0
         self.cmd.update(vx=vx, vy=vy, wz=wz)
 
         # arm: wanted speed in mm/s (the robot thread turns it into safe small steps)
         rate_x = deadzone(ax["RT"] - ax["LT"], 0.1) * self.cfg["arm_speed"] * scale
         rate_y = -deadzone(ax["RY"]) * self.cfg["arm_speed"] * scale
-        if self.estop:
+        if self.estop or self.auto_running:
             rate_x = rate_y = 0.0
         self.cmd.update(arm_dx=rate_x * 0.2, arm_dy=rate_y * 0.2)     # shown as mm per 0.2 s
 
@@ -1851,6 +2197,8 @@ class App(tk.Tk):
                     self.connected = False
                     self.btn_connect.config(text="Connect", state="normal")
                     self.status_var.set("Connect failed")
+                elif kind == "auto_done":
+                    self._on_auto_done()
         except queue.Empty:
             pass
 
@@ -1901,7 +2249,7 @@ class App(tk.Tk):
         c = self.cmd
         sv["Drive command"].set(f"x {c['vx']:+.2f}  y {c['vy']:+.2f}  z {c['wz']:+.0f}")
         sv["Arm command"].set(f"dx {c['arm_dx']:+.1f}  dy {c['arm_dy']:+.1f} mm")
-        sv["Mode"].set("E-STOP" if self.estop else ("SLOW" if self.slow else "NORMAL"))
+        sv["Mode"].set("AUTO" if self.auto_running else ("E-STOP" if self.estop else ("SLOW" if self.slow else "NORMAL")))
         sv["Uptime"].set(f"{int(time.time() - self._connect_time)} s" if self.connected and self._connect_time else "-")
         sv["Controller"].set(self.input_name)
 
