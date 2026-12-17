@@ -1,4 +1,4 @@
-Disclaimer: This program was built in python by Claude Sonnet 5.5
+Disclaimer: This program was built in python by Claude Sonnet 5.5 and Grok
 
 What it does:
 This program was built to control a DJI Robomaster EP over Wi-Fi with a wired or wireless controller.
