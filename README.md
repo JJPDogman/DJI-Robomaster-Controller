@@ -27,3 +27,13 @@ How to use:
 
 6. OPTIONAL: If you have servos connected to the 1-6 PWM ports on the back of the Robomaster, those servos can be setup
    and put on different buttons on the controller in the Servos (PWM) tab.
+
+7. AUTONOMOUS CODING (new tab):
+
+   - Open the "Coding" tab.
+   - Write Python code or build a sequence with Blocks.
+   - Exact-distance moves: use move(x=0.5) for 0.5 meters forward, move(z=90) for 90 degrees.
+   - Save scripts with the Save button (stored in a scripts/ folder next to the program).
+   - Load or delete saved scripts from the dropdown.
+   - Click Run, or press the chosen controller button (default RB) to start/stop the code.
+   - While autonomous code is running, manual joystick driving is paused.
