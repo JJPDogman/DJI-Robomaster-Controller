@@ -159,7 +159,8 @@ DEFAULT_CFG = {
     "arm_speed": 60.0,          # mm/s
     "grip_power": 50,           # 1-100
     "input": {
-        "source": None,                     # "Keyboard" or a controller's name (None = first run)
+        "source": None,                     # "Keyboard" or a controller's name you picked by hand
+        "explicit": False,                  # False = follow the controllers automatically
         "keyboard": dict(DEFAULT_KEYMAP),
         "pads": {},                         # controller name -> calibrated layout
     },
@@ -184,7 +185,9 @@ def load_config():
         inp = {}
     keymap = dict(DEFAULT_KEYMAP)
     keymap.update(inp.get("keyboard") or {})
-    cfg["input"] = {"source": inp.get("source"), "keyboard": keymap,
+    # "explicit" = you picked the input yourself. Older settings files have no such flag, so a
+    # "Keyboard" saved by an earlier version (when it was only a fallback) is not treated as a choice.
+    cfg["input"] = {"source": inp.get("source"), "explicit": bool(inp.get("explicit")), "keyboard": keymap,
                     "pads": inp.get("pads") if isinstance(inp.get("pads"), dict) else {}}
     return cfg
 
@@ -759,6 +762,8 @@ class App(tk.Tk):
         self.input_name = KEYBOARD_LABEL
         self.keymap = dict(self.cfg["input"]["keyboard"])   # control -> key name
         self.input_source = KEYBOARD_LABEL                  # "Keyboard" or a controller name
+        self.input_explicit = False                         # True once you pick an input in the dropdown
+        self._shown_label = KEYBOARD_LABEL                  # what the dropdown last showed
         self.input_mode = "keyboard"                        # "keyboard" or "pad"
         self.wizard = None                                  # running setup wizard, if any
         self._wiz_down = set()                              # keys held down during the keyboard wizard
@@ -1079,7 +1084,9 @@ class App(tk.Tk):
         self.cfg["conn_type"] = self.conn_var.get()
         self.cfg["sn"] = self.sn_var.get().strip()
         self.cfg["resolution"] = self.res_var.get()
-        self.cfg["input"]["source"] = self.input_source
+        # Only remember the input if you picked it by hand; otherwise keep following the controllers.
+        self.cfg["input"]["explicit"] = bool(self.input_explicit)
+        self.cfg["input"]["source"] = self.input_source if self.input_explicit else None
         self.cfg["input"]["keyboard"] = dict(self.keymap)
         try:
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
@@ -1302,10 +1309,12 @@ class App(tk.Tk):
         """Hand keyboard focus back to the window after editing a text box or
         picking from a dropdown, so the drive keys keep working."""
         for c in widget.winfo_children():
+            # add="+" is essential: without it these binds REPLACE handlers set elsewhere
+            # (that is what once stopped the Input dropdown from doing anything).
             if isinstance(c, tk.Entry):
-                c.bind("<Return>", lambda e: self.focus_set())
+                c.bind("<Return>", lambda e: self.focus_set(), add="+")
             if isinstance(c, ttk.Combobox):
-                c.bind("<<ComboboxSelected>>", lambda e: self.after_idle(self.focus_set))
+                c.bind("<<ComboboxSelected>>", lambda e: self.after_idle(self.focus_set), add="+")
             self._wire_focus(c)
 
     def _typing_in_widget(self):
@@ -1422,6 +1431,7 @@ class App(tk.Tk):
         if self.input_mode == "pad" and self.pad.js is None:
             cur += NOT_CONNECTED
         self.input_var.set(cur)
+        self._shown_label = cur
 
     def _apply_input_source(self, label):
         self.input_source = label
@@ -1440,11 +1450,27 @@ class App(tk.Tk):
         self._update_setup_info()
 
     def _init_input_source(self):
-        src = self.cfg["input"].get("source")
+        """Use the choice you made by hand last time; if you never made one, follow the controllers."""
+        inp = self.cfg["input"]
+        self.input_explicit = bool(inp.get("explicit")) and bool(inp.get("source"))
         labels = [lbl for lbl, _ in self.pad.labels()]
-        if not src:                                  # first run: first controller if any, else keyboard
+        if self.input_explicit:
+            src = inp["source"]
+        else:
             src = labels[0] if labels else KEYBOARD_LABEL
         self._apply_input_source(src)
+
+    def _auto_input(self):
+        """Nothing chosen by hand yet: use the first controller when one is connected, else the keyboard."""
+        if self.input_explicit or self.wizard is not None:
+            return
+        labels = [lbl for lbl, _ in self.pad.labels()]
+        want = labels[0] if labels else KEYBOARD_LABEL
+        attached = self.input_mode == "keyboard" or self.pad.js is not None
+        if want != self.input_source or not attached:
+            self._apply_input_source(want)
+            self.log("Using " + ("the keyboard (no controller found)." if want == KEYBOARD_LABEL
+                                 else "controller: " + want))
 
     def _on_input_selected(self, _e=None):
         label = self.input_var.get()
@@ -1452,9 +1478,17 @@ class App(tk.Tk):
             label = label[:-len(NOT_CONNECTED)]
         if self.wizard is not None:
             self._cancel_wizard("Setup cancelled because the input was changed.")
+        self.input_explicit = True                   # from now on, only you change it
         self._apply_input_source(label)
         self.save_config()
         self.after_idle(self.focus_set)
+
+    def _check_dropdown(self):
+        """Safety net: if the dropdown shows something other than what we last set, the user
+        picked it - apply it even if the selection event was missed."""
+        cur = self.input_var.get()
+        if cur and cur != self._shown_label:
+            self._on_input_selected()
 
     def _rescan_inputs(self):
         self.pad.poll()
@@ -1676,6 +1710,7 @@ class App(tk.Tk):
         pad.poll()
         if pad.changed:                             # a controller was plugged in / unplugged
             pad.changed = False
+            self._auto_input()
             self._refresh_inputs()
             self._update_setup_info()
 
@@ -1825,6 +1860,7 @@ class App(tk.Tk):
             bar["value"] = v * 100 if name in ("LT", "RT") else (v + 1) * 50
         self.btn_label.set("Buttons: " + (", ".join(sorted(self.input_buttons)) or "-"))
 
+        self._check_dropdown()
         if self.wizard is not None:
             self._update_wizard_ui()
         raw = self.pad.raw() if self.input_mode == "pad" else None
