@@ -1,4 +1,4 @@
-##!/usr/bin/env python3
+#!/usr/bin/env python3
 """
 RoboMaster EP Controller
 ========================
@@ -1714,10 +1714,12 @@ class App(tk.Tk):
         # --- Python tab ---
         pyf = ttk.Frame(self.code_nb, padding=4)
         self.code_nb.add(pyf, text="Python")
-        help_txt = ("Available functions (exact distances use chassis.move):\n"
-                    "  move(x=0, y=0, z=0)          # meters forward/right, degrees CCW\n"
-                    "  drive(x=0, y=0, z=0, t=1)    # speed for t seconds then stop\n"
-                    "  arm(x=0, y=0)                # relative arm mm\n"
+        help_txt = ("Available functions (distances are in METERS):\n"
+                    "  move(x=0, y=0, z=0)     # x = forward(+)/back(-) meters\n"
+                    "                          # y = right(+)/left(-) meters (strafe)\n"
+                    "                          # z = CCW(+)/CW(-) degrees\n"
+                    "  drive(x=0, y=0, z=0, t=1)  # speed for t seconds then stop\n"
+                    "  arm(x=0, y=0)           # relative arm mm (x out, y up)\n"
                     "  gripper_open(power=50) / gripper_close(power=50)\n"
                     "  wait(seconds)\n"
                     "  print(...) goes to the log\n"
@@ -1725,27 +1727,36 @@ class App(tk.Tk):
         ttk.Label(pyf, text=help_txt, justify="left", font=("Consolas", 8), foreground="#444").pack(anchor="w")
         self.code_text = tk.Text(pyf, wrap="none", font=("Consolas", 10), undo=True)
         self.code_text.pack(fill="both", expand=True, pady=4)
-        self.code_text.insert("1.0", "# Example: square path\nmove(0.5)\nwait(0.2)\nmove(z=90)\nwait(0.2)\nmove(0.5)\nwait(0.2)\nmove(z=90)\n")
+        self.code_text.insert("1.0", "# Example: square path (distances in meters)\n# x = forward(+)/back(-), y = right(+)/left(-), z = turn CCW(+)/CW(-) degrees\nmove(0.5)\nwait(0.2)\nmove(z=90)\nwait(0.2)\nmove(0.5)\nwait(0.2)\nmove(z=90)\n")
 
         # --- Blocks tab ---
         bf = ttk.Frame(self.code_nb, padding=4)
         self.code_nb.add(bf, text="Blocks")
-        ttk.Label(bf, text="Build a sequence of actions (exact distances supported). Generates Python.",
-                  justify="left").pack(anchor="w")
-        self.blocks_list = tk.Listbox(bf, height=10, font=("Consolas", 9))
-        self.blocks_list.pack(fill="both", expand=True, pady=4)
+        expl = ("Distances are in METERS.  x = forward(+) / back(-)   |   y = right(+) / left(-) strafe   |   z = turn CCW(+) / CW(-) degrees\n"
+                "Example: x=0.5 goes forward half a meter, y=-0.3 strafes left, z=90 turns 90° left (counter-clockwise).")
+        ttk.Label(bf, text=expl, justify="left", font=("TkDefaultFont", 8), foreground="#333", wraplength=500).pack(anchor="w", pady=(0, 4))
+
+        # scrollable area for blocks
+        self.blocks_canvas = tk.Canvas(bf, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(bf, orient="vertical", command=self.blocks_canvas.yview)
+        self.blocks_inner = ttk.Frame(self.blocks_canvas)
+        self.blocks_inner.bind("<Configure>", lambda e: self.blocks_canvas.configure(scrollregion=self.blocks_canvas.bbox("all")))
+        self.blocks_canvas.create_window((0, 0), window=self.blocks_inner, anchor="nw")
+        self.blocks_canvas.configure(yscrollcommand=scrollbar.set)
+        self.blocks_canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
         br = ttk.Frame(bf)
-        br.pack(fill="x")
+        br.pack(fill="x", pady=4)
         ttk.Button(br, text="Add Move", command=lambda: self._add_block("move")).pack(side="left", padx=2)
-        ttk.Button(br, text="Add Turn", command=lambda: self._add_block("turn")).pack(side="left", padx=2)
         ttk.Button(br, text="Add Wait", command=lambda: self._add_block("wait")).pack(side="left", padx=2)
         ttk.Button(br, text="Add Arm", command=lambda: self._add_block("arm")).pack(side="left", padx=2)
         ttk.Button(br, text="Add Gripper", command=lambda: self._add_block("grip")).pack(side="left", padx=2)
-        ttk.Button(br, text="Remove", command=self._remove_block).pack(side="left", padx=8)
-        ttk.Button(br, text="Clear", command=self._clear_blocks).pack(side="left", padx=2)
+        ttk.Button(br, text="Clear All", command=self._clear_blocks).pack(side="left", padx=8)
         ttk.Button(br, text="Generate Python →", command=self._blocks_to_python).pack(side="right", padx=2)
 
-        self.blocks = []  # list of dicts
+        self.blocks = []          # list of dicts
+        self.block_frames = []    # corresponding widget frames
         self._refresh_scripts()
 
     def _refresh_scripts(self):
@@ -1767,7 +1778,7 @@ class App(tk.Tk):
         self.code_text.delete("1.0", "end")
         self.code_text.insert("1.0", f"# {name}\n")
         self.blocks.clear()
-        self._refresh_blocks_list()
+        self._rebuild_block_widgets()
 
     def _save_script(self):
         name = self.current_script_name.get().strip()
@@ -1817,60 +1828,83 @@ class App(tk.Tk):
         except Exception as e:
             messagebox.showerror("Delete failed", str(e))
 
-    # ----- blocks -----
+    # ----- interactive blocks -----
     def _add_block(self, kind):
         if kind == "move":
-            self.blocks.append({"type": "move", "x": 0.5, "y": 0.0, "z": 0.0})
-        elif kind == "turn":
-            self.blocks.append({"type": "turn", "z": 90.0})
+            b = {"type": "move", "x": tk.StringVar(value="0.5"), "y": tk.StringVar(value="0.0"), "z": tk.StringVar(value="0")}
         elif kind == "wait":
-            self.blocks.append({"type": "wait", "t": 1.0})
+            b = {"type": "wait", "t": tk.StringVar(value="1.0")}
         elif kind == "arm":
-            self.blocks.append({"type": "arm", "x": 0, "y": 20})
+            b = {"type": "arm", "x": tk.StringVar(value="0"), "y": tk.StringVar(value="20")}
         elif kind == "grip":
-            self.blocks.append({"type": "grip", "action": "open"})
-        self._refresh_blocks_list()
+            b = {"type": "grip", "action": tk.StringVar(value="open")}
+        else:
+            return
+        self.blocks.append(b)
+        self._rebuild_block_widgets()
 
-    def _remove_block(self):
-        sel = self.blocks_list.curselection()
-        if sel:
-            del self.blocks[sel[0]]
-            self._refresh_blocks_list()
+    def _remove_block(self, idx):
+        if 0 <= idx < len(self.blocks):
+            del self.blocks[idx]
+            self._rebuild_block_widgets()
 
     def _clear_blocks(self):
         self.blocks.clear()
-        self._refresh_blocks_list()
+        self._rebuild_block_widgets()
 
-    def _refresh_blocks_list(self):
-        self.blocks_list.delete(0, "end")
+    def _rebuild_block_widgets(self):
+        for fr in self.block_frames:
+            fr.destroy()
+        self.block_frames.clear()
         for i, b in enumerate(self.blocks):
+            fr = ttk.Frame(self.blocks_inner, padding=3, relief="groove", borderwidth=1)
+            fr.pack(fill="x", pady=2, padx=2)
+            self.block_frames.append(fr)
+            ttk.Label(fr, text=f"{i+1}.", width=3).pack(side="left")
             if b["type"] == "move":
-                self.blocks_list.insert("end", f"{i+1}. Move x={b['x']:.2f}m y={b['y']:.2f}m z={b['z']:.0f}°")
-            elif b["type"] == "turn":
-                self.blocks_list.insert("end", f"{i+1}. Turn {b['z']:.0f}°")
+                ttk.Label(fr, text="Move  x(m):").pack(side="left")
+                ttk.Entry(fr, textvariable=b["x"], width=6).pack(side="left", padx=2)
+                ttk.Label(fr, text=" y(m):").pack(side="left")
+                ttk.Entry(fr, textvariable=b["y"], width=6).pack(side="left", padx=2)
+                ttk.Label(fr, text=" z(°):").pack(side="left")
+                ttk.Entry(fr, textvariable=b["z"], width=6).pack(side="left", padx=2)
             elif b["type"] == "wait":
-                self.blocks_list.insert("end", f"{i+1}. Wait {b['t']:.1f}s")
+                ttk.Label(fr, text="Wait  seconds:").pack(side="left")
+                ttk.Entry(fr, textvariable=b["t"], width=6).pack(side="left", padx=2)
             elif b["type"] == "arm":
-                self.blocks_list.insert("end", f"{i+1}. Arm x={b['x']} y={b['y']} mm")
+                ttk.Label(fr, text="Arm  x(mm):").pack(side="left")
+                ttk.Entry(fr, textvariable=b["x"], width=6).pack(side="left", padx=2)
+                ttk.Label(fr, text=" y(mm):").pack(side="left")
+                ttk.Entry(fr, textvariable=b["y"], width=6).pack(side="left", padx=2)
             elif b["type"] == "grip":
-                self.blocks_list.insert("end", f"{i+1}. Gripper {b['action']}")
+                ttk.Label(fr, text="Gripper:").pack(side="left")
+                ttk.Combobox(fr, textvariable=b["action"], values=["open", "close"], width=8, state="readonly").pack(side="left", padx=2)
+            ttk.Button(fr, text="✕", width=2, command=lambda idx=i: self._remove_block(idx)).pack(side="right")
 
     def _blocks_to_python(self):
-        lines = ["# Generated from blocks"]
+        lines = ["# Generated from blocks\n# Distances in meters. x=forward(+)/back(-), y=right(+)/left(-), z=CCW(+)/CW(-) degrees"]
         for b in self.blocks:
-            if b["type"] == "move":
-                lines.append(f"move(x={b['x']}, y={b['y']}, z={b['z']})")
-            elif b["type"] == "turn":
-                lines.append(f"move(z={b['z']})")
-            elif b["type"] == "wait":
-                lines.append(f"wait({b['t']})")
-            elif b["type"] == "arm":
-                lines.append(f"arm(x={b['x']}, y={b['y']})")
-            elif b["type"] == "grip":
-                if b["action"] == "open":
-                    lines.append("gripper_open()")
-                else:
-                    lines.append("gripper_close()")
+            try:
+                if b["type"] == "move":
+                    x = float(b["x"].get() or 0)
+                    y = float(b["y"].get() or 0)
+                    z = float(b["z"].get() or 0)
+                    lines.append(f"move(x={x}, y={y}, z={z})")
+                elif b["type"] == "wait":
+                    t = float(b["t"].get() or 1)
+                    lines.append(f"wait({t})")
+                elif b["type"] == "arm":
+                    x = int(float(b["x"].get() or 0))
+                    y = int(float(b["y"].get() or 0))
+                    lines.append(f"arm(x={x}, y={y})")
+                elif b["type"] == "grip":
+                    act = b["action"].get()
+                    if act == "open":
+                        lines.append("gripper_open()")
+                    else:
+                        lines.append("gripper_close()")
+            except Exception:
+                continue
         code = "\n".join(lines) + "\n"
         self.code_text.delete("1.0", "end")
         self.code_text.insert("1.0", code)
