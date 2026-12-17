@@ -32,7 +32,7 @@ How to use:
 
    - Open the "Coding" tab.
    - Write Python code or build a sequence with Blocks.
-   - Exact-distance moves: use move(x=0.5) for 0.5 meters forward, move(z=90) for 90 degrees.
+   - Exact-distance moves: use move(x=0.5) for 0.5 meters forward, move(z=90) for 90 degrees. Distances are in meters: x = forward(+) / back(-), y = right(+) / left(-) strafe, z = turn        CCW(+) / CW(-) degrees.
    - Save scripts with the Save button (stored in a scripts/ folder next to the program).
    - Load or delete saved scripts from the dropdown.
    - Click Run, or press the chosen controller button (default RB) to start/stop the code.
