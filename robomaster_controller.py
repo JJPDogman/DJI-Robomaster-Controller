@@ -3,8 +3,8 @@
 RoboMaster EP Controller
 ========================
 Wireless Xbox-controller driving + arm/gripper control, live camera feed,
-live telemetry, PWM servo mapping, and an Autonomous Coding tab
-(Python + simple blocks, exact-distance moves, save/load scripts).
+live telemetry, and a GUI for mapping controller buttons to hobby servos
+plugged into the robot's PWM ports.
 
 Install:   pip install robomaster opencv-python pillow pygame
 Run:       python robomaster_controller.py
@@ -50,7 +50,7 @@ import time
 from dataclasses import dataclass, asdict
 
 import tkinter as tk
-from tkinter import ttk, messagebox, simpledialog
+from tkinter import ttk, messagebox, filedialog
 
 import cv2
 from PIL import Image, ImageTk
@@ -60,12 +60,13 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import pygame
 
 try:
-    from robomaster import robot, camera as rm_camera, conn as rm_conn
+    from robomaster import robot, camera as rm_camera, conn as rm_conn, action as rm_action
     SDK_ERROR = None
 except Exception as exc:  # GUI still opens so you can test the controller
     robot = None
     rm_camera = None
     rm_conn = None
+    rm_action = None
     SDK_ERROR = repr(exc)
 
 # When bundled into an exe, keep the settings file next to the exe (portable),
@@ -75,8 +76,63 @@ if getattr(sys, "frozen", False):
 else:
     _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(_APP_DIR, "robomaster_config.json")
-SCRIPTS_DIR = os.path.join(_APP_DIR, "scripts")
-os.makedirs(SCRIPTS_DIR, exist_ok=True)
+ERROR_LOG_PATH = os.path.join(_APP_DIR, "robomaster_error.log")
+
+# ---- crash reporting ------------------------------------------------------------
+# A windowed exe has no console, so an unhandled error would otherwise just vanish (or kill the
+# window). Everything unexpected is written to robomaster_error.log next to the exe.
+import traceback
+
+_crash_hook = None          # set by App: shows the error in the log box / a dialog
+
+
+def write_error_log(where, exc_type, exc, tb):
+    text = "".join(traceback.format_exception(exc_type, exc, tb))
+    try:
+        with open(ERROR_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write("---- %s  (%s)\n%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), where, text))
+    except Exception:
+        pass
+    if _crash_hook is not None:
+        try:
+            _crash_hook(where, exc_type, exc, text)
+        except Exception:
+            pass
+
+
+def install_crash_logging():
+    def _sys_hook(t, v, tb):
+        write_error_log("main thread", t, v, tb)
+
+    def _thread_hook(args):
+        write_error_log("thread " + str(getattr(args.thread, "name", "?")),
+                        args.exc_type, args.exc_value, args.exc_traceback)
+
+    sys.excepthook = _sys_hook
+    if hasattr(threading, "excepthook"):
+        threading.excepthook = _thread_hook
+    try:                                    # hard crashes (native code) leave a trace too
+        import faulthandler
+        global _fault_file
+        _fault_file = open(os.path.join(_APP_DIR, "robomaster_fault.log"), "a")
+        faulthandler.enable(file=_fault_file)
+    except Exception:
+        pass
+
+
+# ---- servo outputs ----------------------------------------------------------------
+# "servo" = the robot's 3 servo ports (SDK: servo.moveto, angle -180..180, 0 = centre)
+# "pwm"   = the 6-pin PWM header on the chassis (SDK: chassis.set_pwm_value, duty in whole %)
+IFACE_LABELS = {"servo": "Servo port (1-3)", "pwm": "PWM port (1-6)"}
+IFACE_FROM_LABEL = {v: k for k, v in IFACE_LABELS.items()}
+IFACE_RANGE = {"servo": (-180.0, 180.0), "pwm": (0.0, 180.0)}
+IFACE_CENTER = {"servo": 0.0, "pwm": 90.0}
+IFACE_PORTS = {"servo": 3, "pwm": 6}
+
+
+def binding_iface(b):
+    i = b.get("iface")
+    return i if i in IFACE_LABELS else "pwm"      # bindings from older versions used the PWM header
 
 RESERVED_BUTTONS = {"A", "B", "X", "Y", "Start"}
 BINDABLE_BUTTONS = ["LB", "RB", "LS", "RS", "Back", "DPad Up", "DPad Down", "DPad Left", "DPad Right"]
@@ -166,11 +222,12 @@ DEFAULT_CFG = {
         "keyboard": dict(DEFAULT_KEYMAP),
         "pads": {},                         # controller name -> calibrated layout
     },
+    "auto": {"mode": "python", "code": None, "blocks": [], "invert_turn": False},
     "bindings": [
-        {"name": "Servo 1 up", "port": 1, "button": "RB", "mode": SERVO_MODES[2],
-         "angle_a": 0, "angle_b": 180, "speed": 90, "min_us": 500, "max_us": 2500},
-        {"name": "Servo 1 down", "port": 1, "button": "LB", "mode": SERVO_MODES[3],
-         "angle_a": 0, "angle_b": 180, "speed": 90, "min_us": 500, "max_us": 2500},
+        {"name": "Servo 1 up", "iface": "servo", "port": 1, "button": "RB", "mode": SERVO_MODES[2],
+         "angle_a": -90, "angle_b": 90, "speed": 90, "min_us": 500, "max_us": 2500},
+        {"name": "Servo 1 down", "iface": "servo", "port": 1, "button": "LB", "mode": SERVO_MODES[3],
+         "angle_a": -90, "angle_b": 90, "speed": 90, "min_us": 500, "max_us": 2500},
     ],
 }
 
@@ -191,7 +248,37 @@ def load_config():
     # "Keyboard" saved by an earlier version (when it was only a fallback) is not treated as a choice.
     cfg["input"] = {"source": inp.get("source"), "explicit": bool(inp.get("explicit")), "keyboard": keymap,
                     "pads": inp.get("pads") if isinstance(inp.get("pads"), dict) else {}}
+    auto = cfg.get("auto") if isinstance(cfg.get("auto"), dict) else {}
+    cfg["auto"] = {"mode": auto.get("mode") if auto.get("mode") in ("python", "blocks") else "python",
+                   "code": auto.get("code") if isinstance(auto.get("code"), str) else None,
+                   "blocks": [b for b in auto.get("blocks", []) if isinstance(b, dict) and b.get("type") in BLOCK_SPECS],
+                   "invert_turn": bool(auto.get("invert_turn"))}
+    cfg["bindings"] = [b for b in (sanitize_binding(x) for x in cfg.get("bindings") or []) if b]
     return cfg
+
+
+def sanitize_binding(b):
+    """Fill in anything missing / malformed in a saved binding so later code can trust it."""
+    if not isinstance(b, dict):
+        return None
+    try:
+        iface = binding_iface(b)
+        lo, hi = IFACE_RANGE[iface]
+        out = {
+            "name": str(b.get("name") or "Servo"),
+            "iface": iface,
+            "port": min(IFACE_PORTS[iface], max(1, int(b.get("port", 1)))),
+            "button": b.get("button") if b.get("button") in BINDABLE_BUTTONS else "LB",
+            "mode": b.get("mode") if b.get("mode") in SERVO_MODES else SERVO_MODES[0],
+            "angle_a": min(hi, max(lo, float(b.get("angle_a", IFACE_CENTER[iface])))),
+            "angle_b": min(hi, max(lo, float(b.get("angle_b", IFACE_CENTER[iface])))),
+            "speed": max(1.0, float(b.get("speed", 90))),
+            "min_us": int(b.get("min_us", 500)),
+            "max_us": int(b.get("max_us", 2500)),
+        }
+        return out
+    except (TypeError, ValueError):
+        return None
 
 
 def deadzone(v, d=0.12):
@@ -659,11 +746,11 @@ class KeyboardWizard:
 # Servo (PWM port) manager
 # --------------------------------------------------------------------------- #
 class ServoManager:
-    PWM_FREQ = 50  # Hz, standard hobby servo
+    PWM_FREQ = 50  # Hz, standard hobby servo (PWM header only)
 
     def __init__(self, app):
         self.app = app
-        self.angle = {}
+        self.angle = {}             # (iface, port) -> current logical angle
         self.toggled = {}
         self.freq_ready = set()
 
@@ -674,32 +761,44 @@ class ServoManager:
     def reset_state(self):
         self.toggled.clear()
 
-    def get_angle(self, port):
-        if port not in self.angle:
-            first = next((b for b in self.bindings if b["port"] == port), None)
-            self.angle[port] = float(first["angle_a"]) if first else 90.0
-        return self.angle[port]
+    @staticmethod
+    def _key(b):
+        return (binding_iface(b), int(b["port"]))
+
+    def get_angle(self, b):
+        key = self._key(b)
+        if key not in self.angle:
+            lo, hi = sorted((float(b["angle_a"]), float(b["angle_b"])))
+            self.angle[key] = min(hi, max(lo, IFACE_CENTER[key[0]]))
+        return self.angle[key]
 
     def on_connect(self):
+        """Forget what we think the servos are doing. Nothing is moved until you press a button,
+        so a servo is never yanked to a position just because the app connected."""
         self.freq_ready.clear()
-        for port in sorted({b["port"] for b in self.bindings}):
-            first = next(b for b in self.bindings if b["port"] == port)
-            self.angle.pop(port, None)
-            self.set_angle(port, float(first["angle_a"]), first)
+        self.angle.clear()
+        self.toggled.clear()
 
-    def set_angle(self, port, angle, b):
-        angle = max(0.0, min(180.0, angle))
-        self.angle[port] = angle
-        self.output(port, angle, b["min_us"], b["max_us"])
+    def set_angle(self, b, angle):
+        lo, hi = IFACE_RANGE[binding_iface(b)]
+        angle = max(lo, min(hi, float(angle)))
+        self.angle[self._key(b)] = angle
+        self.output(binding_iface(b), int(b["port"]), angle, b["min_us"], b["max_us"])
 
-    def output(self, port, angle, min_us, max_us):
-        """Queue a PWM value. The robot thread sends it, so a slow reply never freezes the window."""
+    def output(self, iface, port, angle, min_us=500, max_us=2500):
+        """Queue an output. A background thread sends it, so a slow reply never freezes the window."""
         if self.app.ep is None or not self.app.connected:
             return
-        pulse = min_us + (angle / 180.0) * (max_us - min_us)
-        duty = round(pulse / (1_000_000 / self.PWM_FREQ) * 100.0, 2)
-        with self.app.cmd_lock:
-            self.app.pwm_pending[port] = duty       # only the newest value per port matters
+        if iface == "servo":
+            with self.app.cmd_lock:
+                self.app.servo_pending[int(port)] = int(round(angle))   # newest value per port wins
+        else:
+            pulse = min_us + (angle / 180.0) * (max_us - min_us)
+            # The SDK takes whole percent only (and ignores 0), so ~11 positions at 50 Hz.
+            duty = int(round(pulse / (1_000_000 / self.PWM_FREQ) * 100.0))
+            duty = max(1, min(100, duty))
+            with self.app.cmd_lock:
+                self.app.pwm_pending[int(port)] = duty
 
     def press(self, button):
         for i, b in enumerate(self.bindings):
@@ -707,21 +806,21 @@ class ServoManager:
                 continue
             if b["mode"] == SERVO_MODES[0]:
                 self.toggled[i] = not self.toggled.get(i, False)
-                self.set_angle(b["port"], b["angle_b"] if self.toggled[i] else b["angle_a"], b)
+                self.set_angle(b, b["angle_b"] if self.toggled[i] else b["angle_a"])
             elif b["mode"] == SERVO_MODES[1]:
-                self.set_angle(b["port"], b["angle_b"], b)
+                self.set_angle(b, b["angle_b"])
 
     def release(self, button):
         for b in self.bindings:
             if b["button"] == button and b["mode"] == SERVO_MODES[1]:
-                self.set_angle(b["port"], b["angle_a"], b)
+                self.set_angle(b, b["angle_a"])
 
     def tick(self, dt, held):
         for b in self.bindings:
             if b["button"] not in held:
                 continue
             lo, hi = sorted((float(b["angle_a"]), float(b["angle_b"])))
-            cur = self.get_angle(b["port"])
+            cur = self.get_angle(b)
             if b["mode"] == SERVO_MODES[2]:
                 new = min(hi, cur + b["speed"] * dt)
             elif b["mode"] == SERVO_MODES[3]:
@@ -729,7 +828,301 @@ class ServoManager:
             else:
                 continue
             if abs(new - cur) > 0.05:
-                self.set_angle(b["port"], new, b)
+                self.set_angle(b, new)
+
+
+# --------------------------------------------------------------------------- #
+# Autonomous programs: API, block definitions, code generator
+# --------------------------------------------------------------------------- #
+class StopProgram(BaseException):
+    """Raised inside a running program when you press Stop (BaseException so a program's own
+    `except Exception:` can't swallow it)."""
+
+
+class AutoAPI:
+    """Everything a program can call. Distances are in metres, angles in degrees, time in seconds."""
+
+    def __init__(self, app, ep, stop_event, invert_turn=False):
+        self.app, self.ep, self._stop, self.invert_turn = app, ep, stop_event, invert_turn
+
+    # ---- helpers
+    def _chk(self):
+        if self._stop.is_set():
+            raise StopProgram()
+
+    def _act(self, label, start, timeout):
+        self._chk()
+        res = self.app._do_action(self.ep, label, start, timeout, abort=self._stop.is_set)
+        self._chk()
+        if res != "ok":
+            self.app.log(f"{label}: {res} (program continues)")
+        return res == "ok"
+
+    @staticmethod
+    def _num(v, name):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            raise ValueError(f"{name} must be a number, got {v!r}")
+
+    # ---- driving by exact distance / angle
+    def move(self, forward=0.0, right=0.0, speed=0.5):
+        """Drive forward/right by exact distances (metres; negative = backward/left). Waits until done."""
+        x, y = self._num(forward, "forward"), self._num(right, "right")
+        if abs(x) > 5 or abs(y) > 5:
+            raise ValueError("The robot can move at most 5 m per move command - use several.")
+        spd = min(2.0, max(0.5, self._num(speed, "speed")))
+        dist = (x * x + y * y) ** 0.5
+        if dist < 0.005:
+            return True
+        return self._act("Move", lambda: self.ep.chassis.move(x=x, y=y, z=0, xy_speed=spd), dist / spd + 4.0)
+
+    def forward(self, metres, speed=0.5):
+        return self.move(forward=metres, speed=speed)
+
+    def backward(self, metres, speed=0.5):
+        return self.move(forward=-self._num(metres, "metres"), speed=speed)
+
+    def right(self, metres, speed=0.5):
+        return self.move(right=metres, speed=speed)
+
+    def left(self, metres, speed=0.5):
+        return self.move(right=-self._num(metres, "metres"), speed=speed)
+
+    def turn_left(self, degrees, speed=60):
+        return self.turn(-self._num(degrees, "degrees"), speed)
+
+    def turn_right(self, degrees, speed=60):
+        return self.turn(degrees, speed)
+
+    def turn(self, degrees, speed=60):
+        """Rotate on the spot by exact degrees. Positive = clockwise (right)."""
+        deg = self._num(degrees, "degrees")
+        if abs(deg) > 1800:
+            raise ValueError("At most 1800 degrees per turn command.")
+        if abs(deg) < 0.1:
+            return True
+        spd = min(540.0, max(10.0, self._num(speed, "speed")))
+        # Assumed SDK convention: positive z = counter-clockwise, so "right" is negative.
+        # The "Invert turns" checkbox flips it if your robot turns the other way.
+        z = deg if self.invert_turn else -deg
+        return self._act("Turn", lambda: self.ep.chassis.move(x=0, y=0, z=z, z_speed=spd), abs(deg) / spd + 4.0)
+
+    def drive(self, x=0.0, y=0.0, z=0.0, seconds=1.0):
+        """Drive at a speed (m/s, m/s, deg/s) for a number of seconds, then stop."""
+        self._chk()
+        end = time.time() + self._num(seconds, "seconds")
+        try:
+            while time.time() < end:
+                self._chk()
+                self.ep.chassis.drive_speed(x=x, y=y, z=z, timeout=0.3)
+                time.sleep(0.05)
+        finally:
+            self.stop()
+
+    def stop(self):
+        try:
+            self.ep.chassis.drive_speed(x=0, y=0, z=0)
+        except Exception:
+            pass
+
+    # ---- arm and gripper
+    def arm_move(self, x_mm=0, y_mm=0):
+        """Move the arm by x (forward) / y (up) millimetres from where it is."""
+        x, y = int(round(self._num(x_mm, "x_mm"))), int(round(self._num(y_mm, "y_mm")))
+        return self._act("Arm", lambda: self.ep.robotic_arm.move(x=x, y=y), 5.0)
+
+    def arm_to(self, x_mm, y_mm):
+        """Move the arm to an absolute position (mm)."""
+        x, y = int(round(self._num(x_mm, "x_mm"))), int(round(self._num(y_mm, "y_mm")))
+        return self._act("Arm", lambda: self.ep.robotic_arm.moveto(x=x, y=y), 6.0)
+
+    def arm_center(self):
+        return self._act("Arm recenter", self.ep.robotic_arm.recenter, 6.0)
+
+    def gripper_open(self, seconds=1.5, power=50):
+        self._grip("open", seconds, power)
+
+    def gripper_close(self, seconds=1.5, power=50):
+        self._grip("close", seconds, power)
+
+    def _grip(self, what, seconds, power):
+        self._chk()
+        p = int(min(100, max(1, self._num(power, "power"))))
+        try:
+            (self.ep.gripper.open if what == "open" else self.ep.gripper.close)(power=p)
+            self.wait(seconds)
+        finally:
+            try:
+                self.ep.gripper.pause()
+            except Exception:
+                pass
+
+    def servo(self, port, angle, output="servo"):
+        """Servo port 1-3 (angle -180..180, 0 = centre) or output="pwm" for PWM header 1-6 (angle 0..180)."""
+        port, angle = int(self._num(port, "port")), self._num(angle, "angle")
+        iface = "pwm" if str(output).lower().startswith("pwm") else "servo"
+        if not 1 <= port <= IFACE_PORTS[iface]:
+            raise ValueError(f"{iface} port must be 1-{IFACE_PORTS[iface]}")
+        lo, hi = IFACE_RANGE[iface]
+        angle = max(lo, min(hi, angle))
+        if iface == "servo":
+            return self._act(f"Servo port {port}", lambda: self.ep.servo.moveto(index=port, angle=int(round(angle))), 3.0)
+        duty = int(round((500 + angle / 180.0 * 2000) / 20000.0 * 100.0))
+        self._chk()
+        self.ep.chassis.set_pwm_freq(**{f"pwm{port}": ServoManager.PWM_FREQ})
+        return bool(self.ep.chassis.set_pwm_value(**{f"pwm{port}": max(1, min(100, duty))}))
+
+    # ---- misc
+    def wait(self, seconds):
+        end = time.time() + self._num(seconds, "seconds")
+        while True:
+            self._chk()
+            left = end - time.time()
+            if left <= 0:
+                return
+            time.sleep(min(0.05, left))
+
+    def running(self):
+        return not self._stop.is_set()
+
+    def battery(self):
+        with self.app.tlock:
+            v = self.app.telemetry.get("battery")
+        return v
+
+    def namespace(self, out):
+        names = ["move", "forward", "backward", "left", "right", "turn", "turn_left", "turn_right", "drive",
+                 "stop", "arm_move", "arm_to", "arm_center", "gripper_open", "gripper_close", "servo",
+                 "wait", "running", "battery"]
+        ns = {n: getattr(self, n) for n in names}
+        ns.update({"rm": self, "ep": self.ep, "time": time, "print": out, "__name__": "__program__"})
+        import math
+        ns["math"] = math
+        return ns
+
+
+# Block definitions: key -> (title, colour, [(param, kind, default, choices)])
+BLOCK_SPECS = {
+    "move":   ("Move",            "#2e7d32", [("dir", "choice", "forward", ["forward", "backward", "left", "right"]),
+                                              ("dist", "num", 0.5, "metres"), ("speed", "num", 0.5, "m/s (0.5-2)")]),
+    "turn":   ("Turn",            "#1565c0", [("dir", "choice", "right", ["left", "right"]),
+                                              ("deg", "num", 90, "degrees"), ("speed", "num", 60, "deg/s (10-540)")]),
+    "arm":    ("Arm move by",     "#ef6c00", [("x", "num", 0, "mm forward"), ("y", "num", 20, "mm up")]),
+    "armto":  ("Arm go to",       "#ef6c00", [("x", "num", 100, "mm"), ("y", "num", 50, "mm")]),
+    "armc":   ("Arm recenter",    "#ef6c00", []),
+    "grip":   ("Gripper",         "#6a1b9a", [("what", "choice", "open", ["open", "close"]),
+                                              ("secs", "num", 1.5, "seconds"), ("power", "num", 50, "% (1-100)")]),
+    "servo":  ("Servo",           "#00838f", [("out", "choice", "servo", ["servo", "pwm"]), ("port", "num", 1, "port"),
+                                              ("angle", "num", 0, "degrees")]),
+    "wait":   ("Wait",            "#546e7a", [("secs", "num", 1.0, "seconds")]),
+    "say":    ("Print message",   "#546e7a", [("text", "text", "Hello", "")]),
+    "repeat": ("Repeat",          "#c62828", [("n", "num", 4, "times")]),
+    "forever": ("Repeat until Stop", "#c62828", []),
+    "end":    ("End repeat",      "#c62828", []),
+}
+
+
+def _n(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        raise ValueError(f"'{v}' is not a number")
+    return repr(int(f)) if f == int(f) else repr(f)
+
+
+def blocks_to_python(blocks):
+    """Turn a block list into Python source (what actually runs). Raises ValueError with a readable message."""
+    lines, depth = [], 0
+    for i, b in enumerate(blocks, 1):
+        t, p = b["type"], b.get("p", {})
+        try:
+            if t == "end":
+                if depth == 0:
+                    raise ValueError("'End repeat' without a Repeat")
+                depth -= 1
+                continue
+            pad = "    " * depth
+            if t == "move":
+                lines.append(f"{pad}{p['dir']}({_n(p['dist'])}, speed={_n(p['speed'])})")
+            elif t == "turn":
+                lines.append(f"{pad}turn_{p['dir']}({_n(p['deg'])}, speed={_n(p['speed'])})")
+            elif t == "arm":
+                lines.append(f"{pad}arm_move({_n(p['x'])}, {_n(p['y'])})")
+            elif t == "armto":
+                lines.append(f"{pad}arm_to({_n(p['x'])}, {_n(p['y'])})")
+            elif t == "armc":
+                lines.append(f"{pad}arm_center()")
+            elif t == "grip":
+                lines.append(f"{pad}gripper_{p['what']}({_n(p['secs'])}, {_n(p['power'])})")
+            elif t == "servo":
+                lines.append(f"{pad}servo({_n(p['port'])}, {_n(p['angle'])}, {p['out']!r})")
+            elif t == "wait":
+                lines.append(f"{pad}wait({_n(p['secs'])})")
+            elif t == "say":
+                lines.append(f"{pad}print({str(p['text'])!r})")
+            elif t == "repeat":
+                lines.append(f"{pad}for _ in range(int({_n(p['n'])})):")
+                lines.append(f"{pad}    pass")
+                depth += 1
+                continue
+            elif t == "forever":
+                lines.append(f"{pad}while running():")
+                lines.append(f"{pad}    wait(0.01)")
+                depth += 1
+                continue
+            else:
+                raise ValueError(f"unknown block '{t}'")
+        except KeyError as e:
+            raise ValueError(f"block {i} ({t}) is missing {e}")
+        except ValueError as e:
+            raise ValueError(f"block {i} ({BLOCK_SPECS.get(t, (t,))[0]}): {e}")
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+PY_EXAMPLE = """# Autonomous program. Distances in metres, angles in degrees.
+# Click "API reference" for everything you can call.
+
+print("Battery:", battery())
+
+# drive a 0.5 m square
+for _ in range(4):
+    forward(0.5)          # exact distance, waits until done
+    turn_right(90)        # exact angle
+
+arm_center()
+gripper_open(1.5)
+arm_move(80, 0)           # 80 mm forward
+gripper_close(1.5)
+arm_move(0, 40)           # 40 mm up
+wait(1)
+print("done")
+"""
+
+PY_REFERENCE = """DRIVING (waits until the move is finished)
+  forward(m, speed=0.5)   backward(m)   left(m)   right(m)     metres, speed 0.5-2 m/s, max 5 m per call
+  move(forward=0, right=0, speed=0.5)    diagonal: forward and sideways together
+  turn_left(deg, speed=60)   turn_right(deg)   turn(deg)       degrees, speed 10-540 deg/s (turn: + = clockwise)
+  drive(x, y, z, seconds)  speed-based drive for a time (m/s, m/s, deg/s)
+  stop()
+
+ARM / GRIPPER
+  arm_move(x_mm, y_mm)    relative: x forward, y up
+  arm_to(x_mm, y_mm)      absolute position        arm_center()
+  gripper_open(seconds=1.5, power=50)   gripper_close(seconds=1.5, power=50)
+
+SERVOS
+  servo(port, angle)                 servo ports 1-3, angle -180..180 (0 = centre)
+  servo(port, angle, "pwm")          PWM header 1-6, angle 0..180
+
+OTHER
+  wait(seconds)    print(...)    battery()    running()  (False after you press Stop)
+  math, time       ep = the raw robomaster SDK robot (advanced)
+
+Example loop that ends when you press Stop:
+  while running():
+      forward(0.3); backward(0.3)
+Each move returns True if the robot confirmed it finished."""
 
 
 # --------------------------------------------------------------------------- #
@@ -738,6 +1131,9 @@ class ServoManager:
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
+        global _crash_hook
+        _crash_hook = self._on_crash
+        install_crash_logging()
         self.title("RoboMaster Controller")
         self.geometry("1320x800")
         self.minsize(1100, 700)
@@ -776,8 +1172,16 @@ class App(tk.Tk):
         self.rq = queue.Queue()                 # one-shot jobs (gripper, recenter, ...)
         self.drive_target = (0.0, 0.0, 0.0)     # latest wanted x, y, z speed
         self.arm_rate = (0.0, 0.0)              # latest wanted arm speed, mm/s (x out, y up)
-        self.pwm_pending = {}                   # port -> latest duty cycle
+        self.pwm_pending = {}                   # PWM header port -> latest duty cycle (%)
+        self.servo_pending = {}                 # servo port -> latest angle
+        self.aq = queue.Queue()                 # one-shot arm jobs (recenter)
+        self.action_lock = threading.RLock()    # arm / servo / chassis-move actions share one SDK slot
+        self.auto_running = False               # an Auto-tab program is running (manual control paused)
+        self.auto_stop = threading.Event()
+        self.auto_thread = None
         self.worker_run = False
+        self.last_result = {}                   # 'arm' / 'servo' -> last outcome (shown in Status)
+        self._out_ok = set()                    # outputs that have been confirmed once
 
         self.telemetry = {}
         self.tlock = threading.Lock()
@@ -794,13 +1198,6 @@ class App(tk.Tk):
         self._arm_t = 0.0
         self._slow_n = 0
         self._connect_time = None
-
-        # --- autonomous coding ---
-        self.auto_running = False
-        self.auto_thread = None
-        self.auto_stop_event = threading.Event()
-        self.auto_trigger_button = tk.StringVar(value="RB")  # button that toggles autonomous
-        self.current_script_name = tk.StringVar(value="")
 
         self._build_ui()
         self._init_input_source()
@@ -868,8 +1265,8 @@ class App(tk.Tk):
         self._build_status_tab(right)
         self._build_controls_tab(right)
         self._build_servo_tab(right)
+        self._build_auto_tab(right)
         self._build_input_tab(right)
-        self._build_coding_tab(right)
 
     def _build_status_tab(self, nb):
         f = ttk.Frame(nb, padding=8)
@@ -877,7 +1274,7 @@ class App(tk.Tk):
         self.stat_vars = {}
         rows = ["Battery", "Attitude (yaw/pitch/roll)", "Position (x/y/z m)", "Velocity (m/s, deg/s)",
                 "Wheel RPM", "Arm position (x/y)", "Gripper", "Camera FPS", "Control loop",
-                "Drive command", "Arm command", "Mode", "Uptime", "Controller"]
+                "Drive command", "Arm command", "Last arm / servo result", "Mode", "Uptime", "Controller"]
         for i, name in enumerate(rows):
             ttk.Label(f, text=name + ":").grid(row=i, column=0, sticky="w", pady=1)
             v = tk.StringVar(value="-")
@@ -942,10 +1339,10 @@ class App(tk.Tk):
 
     def _build_servo_tab(self, nb):
         f = ttk.Frame(nb, padding=8)
-        nb.add(f, text="Servos (PWM)")
-        cols = ("name", "port", "button", "mode", "A", "B")
+        nb.add(f, text="Servos")
+        cols = ("name", "output", "port", "button", "mode", "A", "B")
         self.tree = ttk.Treeview(f, columns=cols, show="headings", height=7, selectmode="browse")
-        for c, w in zip(cols, (110, 40, 80, 170, 40, 40)):
+        for c, w in zip(cols, (100, 100, 40, 70, 150, 40, 40)):
             self.tree.heading(c, text=c.capitalize())
             self.tree.column(c, width=w, anchor="w")
         self.tree.pack(fill="x")
@@ -954,10 +1351,11 @@ class App(tk.Tk):
         ed = ttk.LabelFrame(f, text="Binding editor", padding=8)
         ed.pack(fill="x", pady=8)
         self.b_name = tk.StringVar(value="Servo")
+        self.b_iface = tk.StringVar(value=IFACE_LABELS["servo"])
         self.b_port = tk.IntVar(value=1)
         self.b_btn = tk.StringVar(value="LB")
         self.b_mode = tk.StringVar(value=SERVO_MODES[0])
-        self.b_a = tk.DoubleVar(value=0)
+        self.b_a = tk.DoubleVar(value=-90)
         self.b_b = tk.DoubleVar(value=90)
         self.b_speed = tk.DoubleVar(value=90)
         self.b_min = tk.IntVar(value=500)
@@ -968,19 +1366,31 @@ class App(tk.Tk):
             widget.grid(row=r, column=1, sticky="we", padx=6)
 
         row(0, "Name", ttk.Entry(ed, textvariable=self.b_name))
-        row(1, "PWM port (1-6)", ttk.Spinbox(ed, from_=1, to=6, textvariable=self.b_port, width=5))
+        cb_if = ttk.Combobox(ed, textvariable=self.b_iface, values=list(IFACE_LABELS.values()), state="readonly")
+        row(1, "Output", cb_if)
+        cb_if.bind("<<ComboboxSelected>>", lambda e: self._on_iface_change(), add="+")
+        self.sp_port = ttk.Spinbox(ed, from_=1, to=3, textvariable=self.b_port, width=5)
+        row(2, "Port number", self.sp_port)
         bf = ttk.Frame(ed)
         ttk.Combobox(bf, textvariable=self.b_btn, values=BINDABLE_BUTTONS, state="readonly",
                      width=12).pack(side="left")
         self.btn_learn = ttk.Button(bf, text="Learn", width=8, command=self._start_learn)
         self.btn_learn.pack(side="left", padx=6)
-        row(2, "Button", bf)
-        row(3, "Mode", ttk.Combobox(ed, textvariable=self.b_mode, values=SERVO_MODES, state="readonly"))
-        row(4, "Angle A (deg)", ttk.Spinbox(ed, from_=0, to=180, textvariable=self.b_a, width=7))
-        row(5, "Angle B (deg)", ttk.Spinbox(ed, from_=0, to=180, textvariable=self.b_b, width=7))
-        row(6, "Sweep speed (deg/s)", ttk.Spinbox(ed, from_=5, to=360, textvariable=self.b_speed, width=7))
-        row(7, "Pulse min (us)", ttk.Spinbox(ed, from_=300, to=1500, textvariable=self.b_min, width=7))
-        row(8, "Pulse max (us)", ttk.Spinbox(ed, from_=1500, to=3000, textvariable=self.b_max, width=7))
+        row(3, "Button", bf)
+        row(4, "Mode", ttk.Combobox(ed, textvariable=self.b_mode, values=SERVO_MODES, state="readonly"))
+        self.sp_a = ttk.Spinbox(ed, from_=-180, to=180, textvariable=self.b_a, width=7)
+        self.sp_b = ttk.Spinbox(ed, from_=-180, to=180, textvariable=self.b_b, width=7)
+        row(5, "Angle A (deg)", self.sp_a)
+        row(6, "Angle B (deg)", self.sp_b)
+        row(7, "Sweep speed (deg/s)", ttk.Spinbox(ed, from_=5, to=360, textvariable=self.b_speed, width=7))
+        self.pwm_rows = [
+            (8, "Pulse min (us) - PWM only", ttk.Spinbox(ed, from_=300, to=1500, textvariable=self.b_min, width=7)),
+            (9, "Pulse max (us) - PWM only", ttk.Spinbox(ed, from_=1500, to=3000, textvariable=self.b_max, width=7)),
+        ]
+        for r, lbl, w in self.pwm_rows:
+            row(r, lbl, w)
+        self.iface_hint = ttk.Label(ed, justify="left", wraplength=360, foreground="#666")
+        self.iface_hint.grid(row=10, column=0, columnspan=2, sticky="w", pady=(6, 0))
         ed.columnconfigure(1, weight=1)
 
         bar = ttk.Frame(f)
@@ -989,26 +1399,57 @@ class App(tk.Tk):
         ttk.Button(bar, text="Update selected", command=self._binding_update).pack(side="left", padx=6)
         ttk.Button(bar, text="Delete", command=self._binding_delete).pack(side="left")
 
-        test = ttk.LabelFrame(f, text="Manual test (uses port + pulse range above)", padding=8)
+        test = ttk.LabelFrame(f, text="Manual test (uses the output + port above)", padding=8)
         test.pack(fill="x", pady=8)
-        self.test_lbl = tk.Label(test, text="90", width=5)
+        self.test_lbl = tk.Label(test, text="0", width=5)
         self.test_lbl.pack(side="right")
-        self.test_scale = ttk.Scale(test, from_=0, to=180, command=self._on_test_scale)
-        self.test_scale.set(90)
+        self.test_scale = ttk.Scale(test, from_=-180, to=180, command=self._on_test_scale)
+        self.test_scale.set(0)
         self.test_scale.pack(fill="x", side="left", expand=True)
+        self._on_iface_change(reset=False)
         self._refresh_tree()
 
     # --------------------------------------------------- servo editor logic --
+    def _iface(self):
+        return IFACE_FROM_LABEL.get(self.b_iface.get(), "servo")
+
+    def _on_iface_change(self, reset=True):
+        iface = self._iface()
+        lo, hi = IFACE_RANGE[iface]
+        self.sp_port.config(to=IFACE_PORTS[iface])
+        self.sp_a.config(from_=lo, to=hi)
+        self.sp_b.config(from_=lo, to=hi)
+        self.test_scale.config(from_=lo, to=hi)
+        if reset:
+            try:
+                self.b_port.set(min(max(1, int(self.b_port.get())), IFACE_PORTS[iface]))
+            except (tk.TclError, ValueError):
+                self.b_port.set(1)
+            c = IFACE_CENTER[iface]
+            self.b_a.set(lo + (hi - lo) * 0.25 if iface == "servo" else 0)
+            self.b_b.set(hi - (hi - lo) * 0.25 if iface == "servo" else 180)
+            self.test_scale.set(c)
+        for r, _lbl, w in self.pwm_rows:
+            (w.grid if iface == "pwm" else w.grid_remove)()
+        if iface == "servo":
+            self.iface_hint.config(text="Servo ports 1-3 on the robot. Angle -180..180, 0 = centre. "
+                                        "Use this if the servo is plugged into the 'servo' connectors.")
+        else:
+            self.iface_hint.config(text="The 6-pin PWM header on the chassis. Angle 0..180. The robot only "
+                                        "accepts whole-percent duty cycles, so there are only about 11 distinct positions.")
+
     def _refresh_tree(self):
         self.tree.delete(*self.tree.get_children())
         for i, b in enumerate(self.cfg["bindings"]):
             self.tree.insert("", "end", iid=str(i), values=(
-                b["name"], b["port"], b["button"], b["mode"], b["angle_a"], b["angle_b"]))
+                b["name"], IFACE_LABELS[binding_iface(b)].split(" ")[0], b["port"], b["button"], b["mode"],
+                b["angle_a"], b["angle_b"]))
         self.servos.reset_state()
 
     def _read_editor(self):
         try:
-            b = {"name": self.b_name.get().strip() or "Servo", "port": int(self.b_port.get()),
+            iface = self._iface()
+            b = {"name": self.b_name.get().strip() or "Servo", "iface": iface, "port": int(self.b_port.get()),
                  "button": self.b_btn.get(), "mode": self.b_mode.get(),
                  "angle_a": float(self.b_a.get()), "angle_b": float(self.b_b.get()),
                  "speed": float(self.b_speed.get()), "min_us": int(self.b_min.get()),
@@ -1016,8 +1457,15 @@ class App(tk.Tk):
         except (tk.TclError, ValueError):
             messagebox.showerror("Invalid value", "Please check the numeric fields.")
             return None
-        if not 1 <= b["port"] <= 6:
-            messagebox.showerror("Invalid port", "PWM port must be 1-6.")
+        lo, hi = IFACE_RANGE[iface]
+        if not 1 <= b["port"] <= IFACE_PORTS[iface]:
+            messagebox.showerror("Invalid port", f"{IFACE_LABELS[iface]} must be 1-{IFACE_PORTS[iface]}.")
+            return None
+        if not (lo <= b["angle_a"] <= hi and lo <= b["angle_b"] <= hi):
+            messagebox.showerror("Invalid angle", f"Angles for this output must be between {lo:g} and {hi:g}.")
+            return None
+        if b["speed"] <= 0 or b["min_us"] >= b["max_us"]:
+            messagebox.showerror("Invalid value", "Speed must be > 0 and pulse min < pulse max.")
             return None
         if b["button"] not in BINDABLE_BUTTONS:
             messagebox.showerror("Invalid button", "Pick a button (A, B, X, Y, Start are reserved).")
@@ -1030,6 +1478,7 @@ class App(tk.Tk):
             self.cfg["bindings"].append(b)
             self._refresh_tree()
             self.save_config()
+            self.log(f"Added binding '{b['name']}': {b['button']} -> {IFACE_LABELS[b['iface']]} {b['port']}")
 
     def _binding_update(self):
         sel = self.tree.selection()
@@ -1052,6 +1501,8 @@ class App(tk.Tk):
         if not sel:
             return
         b = self.cfg["bindings"][int(sel[0])]
+        self.b_iface.set(IFACE_LABELS[binding_iface(b)])
+        self._on_iface_change(reset=False)
         self.b_name.set(b["name"]); self.b_port.set(b["port"]); self.b_btn.set(b["button"])
         self.b_mode.set(b["mode"]); self.b_a.set(b["angle_a"]); self.b_b.set(b["angle_b"])
         self.b_speed.set(b["speed"]); self.b_min.set(b["min_us"]); self.b_max.set(b["max_us"])
@@ -1069,10 +1520,351 @@ class App(tk.Tk):
     def _on_test_scale(self, v):
         angle = float(v)
         self.test_lbl.config(text=f"{angle:.0f}")
+        if self.estop:
+            return
         try:
-            self.servos.output(int(self.b_port.get()), angle, int(self.b_min.get()), int(self.b_max.get()))
+            self.servos.output(self._iface(), int(self.b_port.get()), angle,
+                               int(self.b_min.get()), int(self.b_max.get()))
         except (tk.TclError, ValueError):
             pass
+
+    # ------------------------------------------------------------ Auto tab --
+    def _build_auto_tab(self, nb):
+        f = ttk.Frame(nb, padding=6)
+        nb.add(f, text="Auto")
+        a = self.cfg["auto"]
+        self.auto_mode = tk.StringVar(value=a["mode"])
+        self.auto_invert = tk.BooleanVar(value=a["invert_turn"])
+        self.auto_status = tk.StringVar(value="Idle")
+        self.blocks = a["blocks"]
+        self.block_sel = None
+
+        top = ttk.Frame(f)
+        top.pack(fill="x")
+        ttk.Label(top, text="Mode:").pack(side="left")
+        ttk.Radiobutton(top, text="Python", variable=self.auto_mode, value="python",
+                        command=self._auto_mode_changed).pack(side="left", padx=4)
+        ttk.Radiobutton(top, text="Blocks", variable=self.auto_mode, value="blocks",
+                        command=self._auto_mode_changed).pack(side="left", padx=4)
+        ttk.Checkbutton(top, text="Invert turns", variable=self.auto_invert).pack(side="right")
+
+        bar = ttk.Frame(f)
+        bar.pack(fill="x", pady=4)
+        self.btn_auto_run = ttk.Button(bar, text="\u25b6 Run", command=self._auto_run)
+        self.btn_auto_run.pack(side="left")
+        self.btn_auto_stop = ttk.Button(bar, text="\u25a0 Stop", command=self._auto_stop, state="disabled")
+        self.btn_auto_stop.pack(side="left", padx=6)
+        ttk.Label(bar, textvariable=self.auto_status).pack(side="left", padx=8)
+
+        self.auto_out = tk.Text(f, height=7, state="disabled", bg="#1b1b1b", fg="#ddd", font=("Consolas", 9))
+        self.auto_out.pack(side="bottom", fill="x", pady=(6, 0))
+        body = ttk.Frame(f)
+        body.pack(fill="both", expand=True)
+
+        # ---- Python mode
+        self.py_frame = ttk.Frame(body)
+        tb = ttk.Frame(self.py_frame)
+        tb.pack(fill="x", pady=(0, 3))
+        ttk.Button(tb, text="Open...", command=self._py_open).pack(side="left")
+        ttk.Button(tb, text="Save...", command=self._py_save).pack(side="left", padx=4)
+        ttk.Button(tb, text="Example", command=self._py_example).pack(side="left")
+        ttk.Button(tb, text="API reference", command=self._py_reference).pack(side="left", padx=4)
+        ed = ttk.Frame(self.py_frame)
+        ed.pack(fill="both", expand=True)
+        self.py_text = tk.Text(ed, wrap="none", undo=True, font=("Consolas", 10), width=40, height=18)
+        sb = ttk.Scrollbar(ed, command=self.py_text.yview)
+        self.py_text.config(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.py_text.pack(side="left", fill="both", expand=True)
+        self.py_text.insert("1.0", a["code"] if a["code"] is not None else PY_EXAMPLE)
+        self.py_text.edit_reset()
+        self.py_text.bind("<Tab>", lambda e: (self.py_text.insert("insert", "    "), "break")[1])
+
+        # ---- Block mode
+        self.bl_frame = ttk.Frame(body)
+        pal = ttk.Frame(self.bl_frame)
+        pal.pack(side="left", fill="y", padx=(0, 6))
+        for key, (title, color, _params) in BLOCK_SPECS.items():
+            if key == "end":
+                continue
+            tk.Button(pal, text="+ " + title, bg=color, fg="white", activebackground=color, activeforeground="white",
+                      relief="flat", anchor="w", width=16,
+                      command=lambda k=key: self._block_add(k)).pack(pady=1)
+        right = ttk.Frame(self.bl_frame)
+        right.pack(side="left", fill="both", expand=True)
+        btb = ttk.Frame(right)
+        btb.pack(fill="x", pady=(0, 3))
+        ttk.Button(btb, text="Show as Python", command=self._blocks_to_editor).pack(side="left")
+        ttk.Button(btb, text="Open...", command=self._blocks_open).pack(side="left", padx=4)
+        ttk.Button(btb, text="Save...", command=self._blocks_save).pack(side="left")
+        ttk.Button(btb, text="Clear", command=self._blocks_clear).pack(side="left", padx=4)
+        cv_f = ttk.Frame(right)
+        cv_f.pack(fill="both", expand=True)
+        self.bl_canvas = tk.Canvas(cv_f, bg="#f4f4f4", highlightthickness=0, height=300)
+        bsb = ttk.Scrollbar(cv_f, command=self.bl_canvas.yview)
+        self.bl_canvas.config(yscrollcommand=bsb.set)
+        bsb.pack(side="right", fill="y")
+        self.bl_canvas.pack(side="left", fill="both", expand=True)
+        self.bl_inner = tk.Frame(self.bl_canvas, bg="#f4f4f4")
+        self.bl_canvas.create_window((0, 0), window=self.bl_inner, anchor="nw")
+        self.bl_inner.bind("<Configure>", lambda e: self.bl_canvas.config(scrollregion=self.bl_canvas.bbox("all")))
+        self._render_blocks()
+        self._auto_mode_changed()
+        self._auto_write("Auto programs drive the real robot. Keep the area clear; Stop or E-STOP halts a program.\n"
+                         "Distances are in metres, angles in degrees.\n")
+
+    def _auto_mode_changed(self):
+        self.py_frame.pack_forget()
+        self.bl_frame.pack_forget()
+        (self.py_frame if self.auto_mode.get() == "python" else self.bl_frame).pack(fill="both", expand=True)
+
+    # ---- Python helpers
+    def _py_example(self):
+        if self.py_text.get("1.0", "end").strip() and not messagebox.askyesno(
+                "Replace code?", "Replace the code in the editor with the example?"):
+            return
+        self.py_text.delete("1.0", "end")
+        self.py_text.insert("1.0", PY_EXAMPLE)
+
+    def _py_reference(self):
+        w = tk.Toplevel(self)
+        w.title("Auto API reference")
+        t = tk.Text(w, width=88, height=34, font=("Consolas", 10), wrap="none")
+        t.insert("1.0", PY_REFERENCE)
+        t.config(state="disabled")
+        t.pack(fill="both", expand=True)
+
+    def _py_open(self):
+        path = filedialog.askopenfilename(filetypes=[("Python", "*.py"), ("All files", "*.*")])
+        if path:
+            with open(path, "r", encoding="utf-8") as fh:
+                self.py_text.delete("1.0", "end")
+                self.py_text.insert("1.0", fh.read())
+
+    def _py_save(self):
+        path = filedialog.asksaveasfilename(defaultextension=".py", filetypes=[("Python", "*.py")])
+        if path:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(self.py_text.get("1.0", "end-1c") + "\n")
+
+    # ---- block editor
+    def _block_end_index(self, i):
+        depth = 0
+        for j in range(i, len(self.blocks)):
+            t = self.blocks[j]["type"]
+            if t in ("repeat", "forever"):
+                depth += 1
+            elif t == "end":
+                depth -= 1
+                if depth == 0:
+                    return j
+        return None
+
+    def _block_add(self, key):
+        spec = BLOCK_SPECS[key]
+        blk = {"type": key, "p": {n: d for n, _k, d, _x in spec[2]}}
+        idx = len(self.blocks) if self.block_sel is None else self.block_sel + 1
+        new = [blk] + ([{"type": "end", "p": {}}] if key in ("repeat", "forever") else [])
+        self.blocks[idx:idx] = new
+        self.block_sel = idx
+        self._render_blocks()
+
+    def _block_delete(self, i):
+        j = self._block_end_index(i) if self.blocks[i]["type"] in ("repeat", "forever") else None
+        if j is not None:                     # deleting a Repeat also removes its End (and keeps the contents)
+            del self.blocks[j]
+        del self.blocks[i]
+        self.block_sel = None
+        self._render_blocks()
+
+    def _block_move(self, i, d):
+        j = i + d
+        if 0 <= j < len(self.blocks):
+            self.blocks[i], self.blocks[j] = self.blocks[j], self.blocks[i]
+            self.block_sel = j
+            self._render_blocks()
+
+    def _block_select(self, i):
+        self.block_sel = i
+        self._render_blocks()
+
+    def _render_blocks(self):
+        for c in self.bl_inner.winfo_children():
+            c.destroy()
+        if not self.blocks:
+            tk.Label(self.bl_inner, bg="#f4f4f4", fg="#777", justify="left",
+                     text="Click blocks on the left to build a program.\nNew blocks go after the highlighted block.").pack(
+                padx=10, pady=10)
+        depth = 0
+        for i, b in enumerate(self.blocks):
+            title, color, params = BLOCK_SPECS[b["type"]]
+            if b["type"] == "end":
+                depth = max(0, depth - 1)
+            sel = (i == self.block_sel)
+            row = tk.Frame(self.bl_inner, bg=color, highlightthickness=3,
+                           highlightbackground="#ffd600" if sel else color, highlightcolor="#ffd600")
+            row.pack(fill="x", padx=(4 + depth * 22, 4), pady=1)
+            lab = tk.Label(row, text=title, bg=color, fg="white", width=14, anchor="w", font=("Segoe UI", 9, "bold"))
+            lab.pack(side="left", padx=4)
+            for tgt in (row, lab):
+                tgt.bind("<Button-1>", lambda e, i=i: self._block_select(i))
+            for name, kind, _d, extra in params:
+                var = tk.StringVar(value=str(b["p"].get(name, "")))
+                var.trace_add("write", lambda *_a, b=b, n=name, v=var: b["p"].__setitem__(n, v.get()))
+                if kind == "choice":
+                    w = ttk.Combobox(row, textvariable=var, values=extra, state="readonly", width=9)
+                elif kind == "text":
+                    w = ttk.Entry(row, textvariable=var, width=22)
+                else:
+                    w = ttk.Spinbox(row, textvariable=var, from_=-5000, to=5000, increment=0.1 if "metres" in str(extra) else 1,
+                                    width=7)
+                w.pack(side="left", padx=2, pady=2)
+                if kind == "num":
+                    tk.Label(row, text=extra, bg=color, fg="white", font=("Segoe UI", 8)).pack(side="left")
+            for txt, cmd in (("\u2715", lambda i=i: self._block_delete(i)),
+                             ("\u25bc", lambda i=i: self._block_move(i, 1)),
+                             ("\u25b2", lambda i=i: self._block_move(i, -1))):
+                tk.Button(row, text=txt, command=cmd, relief="flat", bg=color, fg="white", activebackground=color,
+                          width=2).pack(side="right")
+            if b["type"] in ("repeat", "forever"):
+                depth += 1
+
+    def _blocks_clear(self):
+        if self.blocks and messagebox.askyesno("Clear", "Remove all blocks?"):
+            self.blocks.clear()
+            self.block_sel = None
+            self._render_blocks()
+
+    def _blocks_to_editor(self):
+        try:
+            code = blocks_to_python(self.blocks)
+        except ValueError as e:
+            messagebox.showerror("Blocks", str(e))
+            return
+        if self.py_text.get("1.0", "end").strip() and not messagebox.askyesno(
+                "Replace code?", "Put this program into the Python editor, replacing what is there?"):
+            return
+        self.py_text.delete("1.0", "end")
+        self.py_text.insert("1.0", "# Generated from blocks\n" + code)
+        self.auto_mode.set("python")
+        self._auto_mode_changed()
+
+    def _blocks_open(self):
+        path = filedialog.askopenfilename(filetypes=[("Block program", "*.json"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            good = [b for b in data if isinstance(b, dict) and b.get("type") in BLOCK_SPECS]
+        except Exception as e:
+            messagebox.showerror("Open", f"Could not read that file: {e}")
+            return
+        self.blocks[:] = [{"type": b["type"], "p": dict(b.get("p") or {})} for b in good]
+        self.block_sel = None
+        self._render_blocks()
+
+    def _blocks_save(self):
+        path = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("Block program", "*.json")])
+        if path:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(self.blocks, fh, indent=2)
+
+    # ---- running programs
+    def _auto_write(self, text):
+        self.auto_out.config(state="normal")
+        self.auto_out.insert("end", text)
+        self.auto_out.see("end")
+        self.auto_out.config(state="disabled")
+
+    def _auto_run(self):
+        if self.auto_running:
+            return
+        if not (self.connected and self.ep is not None):
+            messagebox.showinfo("Not connected", "Connect to the robot first (top of the window).")
+            return
+        if self.estop:
+            messagebox.showinfo("E-STOP is on", "Turn E-STOP off before running a program.")
+            return
+        try:
+            code = (self.py_text.get("1.0", "end") if self.auto_mode.get() == "python"
+                    else blocks_to_python(self.blocks))
+        except ValueError as e:
+            messagebox.showerror("Blocks", str(e))
+            return
+        if not code.strip():
+            self._auto_write("Nothing to run.\n")
+            return
+        try:
+            compiled = compile(code, "<program>", "exec")
+        except SyntaxError as e:
+            self._auto_write(f"Syntax error on line {e.lineno}: {e.msg}\n")
+            return
+        ep = self.ep
+        self.auto_stop.clear()
+        self.auto_running = True
+        self.btn_auto_run.config(state="disabled")
+        self.btn_auto_stop.config(state="normal")
+        self.auto_status.set("Running...")
+        self._auto_write("--- run ---\n")
+        api = AutoAPI(self, ep, self.auto_stop, self.auto_invert.get())
+
+        def out(*a, sep=" ", end="\n", **_k):
+            self.ui_q.put(("auto_out", sep.join(str(x) for x in a) + end))
+
+        def work():
+            result = "finished"
+            try:
+                try:
+                    exec(compiled, api.namespace(out))
+                except StopProgram:
+                    result = "stopped"
+                except SystemExit:
+                    result = "finished"
+                except BaseException as e:
+                    line = None
+                    for fr in traceback.extract_tb(e.__traceback__):
+                        if fr.filename == "<program>":
+                            line = fr.lineno
+                    out(f"Error{' on line %d' % line if line else ''}: {type(e).__name__}: {e}")
+                    result = "error"
+            except BaseException:
+                result = "stopped"
+            for _ in range(3):                                   # clean up even if Stop lands twice
+                try:
+                    api.stop()
+                    ep.gripper.pause()
+                    break
+                except BaseException:
+                    pass
+            self.ui_q.put(("auto_done", result))
+
+        self.auto_thread = threading.Thread(target=work, daemon=True, name="program")
+        self.auto_thread.start()
+
+    def _auto_stop(self):
+        if not self.auto_running:
+            return
+        self.auto_stop.set()
+        self.auto_status.set("Stopping...")
+        t = self.auto_thread
+
+        def inject():                    # breaks out of tight loops that never call the robot
+            if t is not None and t.is_alive() and self.auto_running:
+                try:
+                    import ctypes
+                    ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(t.ident), ctypes.py_object(StopProgram))
+                except Exception:
+                    pass
+        self.after(500, inject)
+
+    def _auto_finished(self, result):
+        self.auto_running = False
+        self.grip_state = None
+        self.btn_auto_run.config(state="normal")
+        self.btn_auto_stop.config(state="disabled")
+        self.auto_status.set("Idle")
+        self._auto_write(f"--- {result} ---\n")
 
     # -------------------------------------------------------------- logging --
     def log(self, msg):
@@ -1098,6 +1890,11 @@ class App(tk.Tk):
         self.cfg["input"]["explicit"] = bool(self.input_explicit)
         self.cfg["input"]["source"] = self.input_source if self.input_explicit else None
         self.cfg["input"]["keyboard"] = dict(self.keymap)
+        try:
+            self.cfg["auto"] = {"mode": self.auto_mode.get(), "code": self.py_text.get("1.0", "end-1c"),
+                                "blocks": self.blocks, "invert_turn": bool(self.auto_invert.get())}
+        except Exception:
+            pass
         try:
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
                 json.dump(self.cfg, f, indent=2)
@@ -1141,12 +1938,18 @@ class App(tk.Tk):
                 self.drive_target = (0.0, 0.0, 0.0)
                 self.arm_rate = (0.0, 0.0)
                 self.pwm_pending = {}
+                self.servo_pending = {}
             self.rq = queue.Queue()
+            self.aq = queue.Queue()
+            self.last_result = {}
+            self._out_ok = set()
             self.ep = ep
             self.cam_run = True
             self.worker_run = True
             threading.Thread(target=self._cam_loop, args=(ep,), daemon=True).start()
-            threading.Thread(target=self._robot_loop, args=(ep,), daemon=True).start()
+            threading.Thread(target=self._robot_loop, args=(ep,), daemon=True, name="drive").start()
+            threading.Thread(target=self._action_loop, args=(ep,), daemon=True, name="arm+servo").start()
+            threading.Thread(target=self._pwm_loop, args=(ep,), daemon=True, name="pwm").start()
             self.ui_q.put(("connected", None))
         except Exception as e:
             self.log(f"Connect failed: {e!r}")
@@ -1178,76 +1981,179 @@ class App(tk.Tk):
         """Run a robot call on the robot thread (never on the GUI thread)."""
         self.rq.put(lambda: self._rcall(label, fn, *a, **kw))
 
-    @staticmethod
-    def _arm_busy(ep):
-        """True while the SDK is still running an arm move.
+    # Three background threads talk to the robot, so one slow reply can't stall the others:
+    #   drive     - chassis speed + gripper + misc one-shot calls
+    #   arm+servo - arm moves and servo-port moves. In the SDK these are "actions" that share one
+    #               slot (a second one sent while the first is running makes the SDK raise an
+    #               error while holding its lock = permanent deadlock), so they are strictly
+    #               one at a time here.
+    #   pwm       - the PWM header (plain calls, not actions)
+    def _on_crash(self, where, exc_type, exc, text):
+        self.log(f"UNEXPECTED ERROR in {where}: {exc!r}  (full details: {ERROR_LOG_PATH})")
 
-        Sending a second arm move while one is running makes the SDK raise an error *while
-        holding its internal lock* and never release it, which deadlocks everything that
-        touches that lock afterwards. So we only ever send when the arm is idle.
-        """
-        disp = getattr(ep.robotic_arm, "_action_dispatcher", None) or getattr(ep, "action_dispatcher", None)
+    def report_callback_exception(self, exc_type, exc, tb):
+        """Tk calls this when any button/menu/timer callback fails: log it and tell the user."""
+        write_error_log("window", exc_type, exc, tb)
         try:
-            if disp is not None:
-                return bool(disp.has_in_progress_actions)
+            messagebox.showerror("Unexpected error",
+                                 f"{exc_type.__name__}: {exc}\n\nThe app is still running.\n"
+                                 f"Details were saved to:\n{ERROR_LOG_PATH}")
         except Exception:
             pass
-        return None             # unknown (SDK internals changed): the caller falls back to timing
 
-    def _arm_recenter(self, ep):
-        end = time.time() + 2.0
-        while self._arm_busy(ep) and time.time() < end and self.ep is ep:
-            time.sleep(0.02)
-        if self._arm_busy(ep):
-            self.log_rate("arm", "Arm is still busy - recenter skipped.")
-            return
-        self._rcall("arm recenter", ep.robotic_arm.recenter)
+    def _wait_idle(self, ep, limit=1.5):
+        """Wait for the SDK to have no action in flight; clear any that never finishes."""
+        disp = getattr(ep, "action_dispatcher", None)
+        if disp is None:
+            return True
+        end = time.time() + limit
+        try:
+            while disp.has_in_progress_actions:
+                if time.time() >= end or self.ep is not ep or not self.worker_run:
+                    break
+                time.sleep(0.02)
+            if not disp.has_in_progress_actions:
+                return True
+            exc_state = getattr(rm_action, "ACTION_EXCEPTION", "action_exception")
+            for act in list(disp._in_progress.values()):          # abandon what never finished
+                try:
+                    act._changeto_state(exc_state)
+                except Exception:
+                    pass
+            if disp.has_in_progress_actions:
+                disp._in_progress.clear()
+            self.log_rate("stuck", "Cleared an unfinished robot action (the robot never reported it done).", 10)
+        except Exception:
+            pass
+        return True
+
+    def _do_action(self, ep, label, start, timeout, abort=None):
+        """Run one SDK action to completion (or timeout). Returns ok / rejected / failed / timeout / error
+        (or "aborted" when `abort()` turns true - used by the Auto tab's Stop button)."""
+        with self.action_lock:
+            return self._do_action_locked(ep, label, start, timeout, abort)
+
+    def _do_action_locked(self, ep, label, start, timeout, abort):
+        self._wait_idle(ep)
+        try:
+            act = start()
+        except Exception as e:
+            self.log_rate(label + "-start", f"{label}: could not send: {e!r}", 5)
+            return "error"
+        try:
+            if abort is None:
+                done = act.wait_for_completed(timeout)
+            else:
+                end, done = time.time() + timeout, False
+                while time.time() < end:
+                    if act._event.wait(0.05) and act.is_completed:
+                        done = True
+                        break
+                    if abort():
+                        act._changeto_state(getattr(rm_action, "ACTION_EXCEPTION", "action_exception"))
+                        return "aborted"
+                if not done:
+                    act._changeto_state(getattr(rm_action, "ACTION_EXCEPTION", "action_exception"))
+        except Exception as e:
+            self.log_rate(label + "-wait", f"{label}: {e!r}", 5)
+            return "error"
+        state = str(getattr(act, "state", ""))
+        if not done:
+            res = "timeout"
+            self.log_rate(label + "-res", f"{label}: no 'done' reply from the robot within {timeout:g}s.", 10)
+        elif "rejected" in state:
+            res = "rejected"
+            self.log_rate(label + "-res", f"{label}: the robot REJECTED the command (at its limit, or busy).", 5)
+        elif getattr(act, "has_failed", False) or "failed" in state or "exception" in state:
+            res = "failed"
+            self.log_rate(label + "-res", f"{label}: FAILED ({getattr(act, 'failure_reason', '') or state}).", 5)
+        else:
+            res = "ok"
+            if label not in self._out_ok:
+                self._out_ok.add(label)
+                self.log(f"{label}: the robot accepted the first command - it is working.")
+        self.last_result[label.split()[0].lower()] = res
+        return res
+
+    def _action_loop(self, ep):
+        last = time.time()
+        acc_x = acc_y = 0.0
+        while self.worker_run and self.ep is ep:
+            t_loop = time.time()
+            try:
+                try:                                          # one-shot arm jobs (recenter)
+                    while True:
+                        self.aq.get_nowait()()
+                except queue.Empty:
+                    pass
+
+                with self.cmd_lock:
+                    servos, self.servo_pending = self.servo_pending, {}
+                    rx, ry = self.arm_rate
+                for port, ang in servos.items():
+                    self._do_action(ep, f"Servo port {port}",
+                                    lambda p=port, a=ang: ep.servo.moveto(index=p, angle=a), 0.8)
+
+                # arm: integrate the wanted speed into whole-mm relative steps, one at a time
+                now = time.time()
+                dt = min(now - last, 1.0)
+                last = now
+                if abs(rx) < 1e-6 and abs(ry) < 1e-6:
+                    acc_x = acc_y = 0.0
+                else:
+                    acc_x = max(-30.0, min(30.0, acc_x + rx * dt))
+                    acc_y = max(-30.0, min(30.0, acc_y + ry * dt))
+                    if abs(acc_x) >= 2.0 or abs(acc_y) >= 2.0:
+                        mx, my = int(acc_x), int(acc_y)       # toward zero; the remainder carries over
+                        acc_x -= mx
+                        acc_y -= my
+                        self._do_action(ep, "Arm", lambda: ep.robotic_arm.move(x=mx, y=my), 1.5)
+            except Exception as e:
+                write_error_log("arm/servo thread", type(e), e, e.__traceback__)
+            time.sleep(max(0.0, 0.05 - (time.time() - t_loop)))
+
+    def _pwm_loop(self, ep):
+        while self.worker_run and self.ep is ep:
+            with self.cmd_lock:
+                pwm, self.pwm_pending = self.pwm_pending, {}
+            for port, duty in pwm.items():
+                label = f"PWM port {port}"
+                try:
+                    if port not in self.servos.freq_ready:
+                        if ep.chassis.set_pwm_freq(**{f"pwm{port}": ServoManager.PWM_FREQ}) is False:
+                            self.log_rate(label, f"{label}: the robot refused the frequency setting.", 5)
+                        self.servos.freq_ready.add(port)
+                    ok = ep.chassis.set_pwm_value(**{f"pwm{port}": duty})
+                except Exception as e:
+                    self.log_rate(label, f"{label} error: {e!r}", 5)
+                    continue
+                if ok is False:
+                    self.log_rate(label, f"{label}: the robot refused the command (duty {duty}%).", 5)
+                elif label not in self._out_ok:
+                    self._out_ok.add(label)
+                    self.log(f"{label}: command accepted by the robot (duty {duty}%).")
+            time.sleep(0.05)
 
     def _robot_loop(self, ep):
-        """The only place that talks to the robot while connected (about 20 times a second)."""
+        """Drive + gripper thread (about 20 times a second)."""
         sent_nonzero = False
-        last_arm = last_arm_sent = time.time()
         while self.worker_run and self.ep is ep:
             t_loop = time.time()
 
-            # 1. one-shot jobs, in order
+            # one-shot jobs, in order
             try:
                 while True:
                     self.rq.get_nowait()()
             except queue.Empty:
                 pass
 
-            # 2. PWM servo outputs (latest value per port)
-            with self.cmd_lock:
-                pwm, self.pwm_pending = self.pwm_pending, {}
-            for port, duty in pwm.items():
-                if port not in self.servos.freq_ready:
-                    self._rcall("pwm", ep.chassis.set_pwm_freq, **{f"pwm{port}": ServoManager.PWM_FREQ})
-                    self.servos.freq_ready.add(port)
-                self._rcall("pwm", ep.chassis.set_pwm_value, **{f"pwm{port}": duty})
-
-            # 3. drive: always send the newest wanted speed (and one final stop)
+            # drive: always send the newest wanted speed (and one final stop)
             with self.cmd_lock:
                 x, y, z = self.drive_target
-                rx, ry = self.arm_rate
             nonzero = abs(x) + abs(y) + abs(z) > 1e-6
             if nonzero or sent_nonzero:
                 self._rcall("drive", ep.chassis.drive_speed, x=x, y=y, z=z, timeout=0.3)
             sent_nonzero = nonzero
-
-            # 4. arm: small relative steps, only when the previous step has finished
-            now = time.time()
-            busy = self._arm_busy(ep)
-            if busy is None:                          # can't ask the SDK: leave a safe gap between moves
-                busy = (now - last_arm_sent) < 0.5
-            if abs(rx) < 1e-6 and abs(ry) < 1e-6:
-                last_arm = now
-            elif not busy:
-                dt = min(now - last_arm, 0.4)
-                mx, my = int(round(rx * dt)), int(round(ry * dt))
-                if abs(mx) >= 1 or abs(my) >= 1:
-                    last_arm = last_arm_sent = now
-                    self._rcall("arm", ep.robotic_arm.move, x=mx, y=my)
 
             time.sleep(max(0.0, 0.05 - (time.time() - t_loop)))
 
@@ -1285,6 +2191,7 @@ class App(tk.Tk):
                 n, t0 = 0, time.time()
 
     def disconnect(self):
+        self._auto_stop()
         ep = self.ep
         self.ep = None
         self.cam_run = False
@@ -1333,9 +2240,9 @@ class App(tk.Tk):
             w = self.focus_get()
         except Exception:
             return False
-        if isinstance(w, tk.Entry):
+        if isinstance(w, (tk.Entry, tk.Text, ttk.Entry)):       # includes spinboxes and the code editor
             try:
-                return str(w.cget("state")) == "normal"
+                return str(w.cget("state")) in ("normal", "")
             except tk.TclError:
                 return True
         return False
@@ -1679,376 +2586,16 @@ class App(tk.Tk):
                   font=("Consolas", 8)).pack(anchor="w")
         self._update_wizard_ui()
 
-    # ---------------------------------------------------------------- coding tab --
-    def _build_coding_tab(self, nb):
-        f = ttk.Frame(nb, padding=6)
-        nb.add(f, text="Coding")
-
-        # Top bar: script management + run controls
-        top = ttk.Frame(f)
-        top.pack(fill="x", pady=(0, 6))
-        ttk.Label(top, text="Script:").pack(side="left")
-        self.script_combo = ttk.Combobox(top, textvariable=self.current_script_name, width=20)
-        self.script_combo.pack(side="left", padx=4)
-        self.script_combo.bind("<<ComboboxSelected>>", self._load_selected_script)
-        ttk.Button(top, text="New", command=self._new_script, width=6).pack(side="left", padx=2)
-        ttk.Button(top, text="Save", command=self._save_script, width=6).pack(side="left", padx=2)
-        ttk.Button(top, text="Delete", command=self._delete_script, width=7).pack(side="left", padx=2)
-        ttk.Button(top, text="Refresh", command=self._refresh_scripts, width=7).pack(side="left", padx=2)
-
-        ttk.Label(top, text="  Trigger btn:").pack(side="left", padx=(12, 0))
-        ttk.Combobox(top, textvariable=self.auto_trigger_button, values=BINDABLE_BUTTONS,
-                     width=10, state="readonly").pack(side="left", padx=4)
-
-        self.btn_run = ttk.Button(top, text="Run", command=self._run_autonomous, width=6)
-        self.btn_run.pack(side="right", padx=2)
-        self.btn_stop = ttk.Button(top, text="Stop", command=self._stop_autonomous, width=6, state="disabled")
-        self.btn_stop.pack(side="right", padx=2)
-        self.auto_status = tk.StringVar(value="Idle")
-        ttk.Label(top, textvariable=self.auto_status, font=("TkDefaultFont", 9, "bold")).pack(side="right", padx=8)
-
-        # Notebook for Python vs Blocks
-        self.code_nb = ttk.Notebook(f)
-        self.code_nb.pack(fill="both", expand=True)
-
-        # --- Python tab ---
-        pyf = ttk.Frame(self.code_nb, padding=4)
-        self.code_nb.add(pyf, text="Python")
-        help_txt = ("Available functions (distances are in METERS):\n"
-                    "  move(x=0, y=0, z=0)     # x = forward(+)/back(-) meters\n"
-                    "                          # y = right(+)/left(-) meters (strafe)\n"
-                    "                          # z = CCW(+)/CW(-) degrees\n"
-                    "  drive(x=0, y=0, z=0, t=1)  # speed for t seconds then stop\n"
-                    "  arm(x=0, y=0)           # relative arm mm (x out, y up)\n"
-                    "  gripper_open(power=50) / gripper_close(power=50)\n"
-                    "  wait(seconds)\n"
-                    "  print(...) goes to the log\n"
-                    "Use stop() or the Stop button / trigger button to halt.")
-        ttk.Label(pyf, text=help_txt, justify="left", font=("Consolas", 8), foreground="#444").pack(anchor="w")
-        self.code_text = tk.Text(pyf, wrap="none", font=("Consolas", 10), undo=True)
-        self.code_text.pack(fill="both", expand=True, pady=4)
-        self.code_text.insert("1.0", "# Example: square path (distances in meters)\n# x = forward(+)/back(-), y = right(+)/left(-), z = turn CCW(+)/CW(-) degrees\nmove(0.5)\nwait(0.2)\nmove(z=90)\nwait(0.2)\nmove(0.5)\nwait(0.2)\nmove(z=90)\n")
-
-        # --- Blocks tab ---
-        bf = ttk.Frame(self.code_nb, padding=4)
-        self.code_nb.add(bf, text="Blocks")
-        expl = ("Distances are in METERS.  x = forward(+) / back(-)   |   y = right(+) / left(-) strafe   |   z = turn CCW(+) / CW(-) degrees\n"
-                "Example: x=0.5 goes forward half a meter, y=-0.3 strafes left, z=90 turns 90° left (counter-clockwise).")
-        ttk.Label(bf, text=expl, justify="left", font=("TkDefaultFont", 8), foreground="#333", wraplength=500).pack(anchor="w", pady=(0, 4))
-
-        # scrollable area for blocks
-        self.blocks_canvas = tk.Canvas(bf, highlightthickness=0)
-        scrollbar = ttk.Scrollbar(bf, orient="vertical", command=self.blocks_canvas.yview)
-        self.blocks_inner = ttk.Frame(self.blocks_canvas)
-        self.blocks_inner.bind("<Configure>", lambda e: self.blocks_canvas.configure(scrollregion=self.blocks_canvas.bbox("all")))
-        self.blocks_canvas.create_window((0, 0), window=self.blocks_inner, anchor="nw")
-        self.blocks_canvas.configure(yscrollcommand=scrollbar.set)
-        self.blocks_canvas.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-
-        br = ttk.Frame(bf)
-        br.pack(fill="x", pady=4)
-        ttk.Button(br, text="Add Move", command=lambda: self._add_block("move")).pack(side="left", padx=2)
-        ttk.Button(br, text="Add Wait", command=lambda: self._add_block("wait")).pack(side="left", padx=2)
-        ttk.Button(br, text="Add Arm", command=lambda: self._add_block("arm")).pack(side="left", padx=2)
-        ttk.Button(br, text="Add Gripper", command=lambda: self._add_block("grip")).pack(side="left", padx=2)
-        ttk.Button(br, text="Clear All", command=self._clear_blocks).pack(side="left", padx=8)
-        ttk.Button(br, text="Generate Python →", command=self._blocks_to_python).pack(side="right", padx=2)
-
-        self.blocks = []          # list of dicts
-        self.block_frames = []    # corresponding widget frames
-        self._refresh_scripts()
-
-    def _refresh_scripts(self):
-        try:
-            files = [f[:-3] for f in os.listdir(SCRIPTS_DIR) if f.endswith(".py")]
-            files.sort()
-            self.script_combo["values"] = files
-        except Exception:
-            self.script_combo["values"] = []
-
-    def _new_script(self):
-        name = tk.simpledialog.askstring("New script", "Script name (no .py):")
-        if not name:
-            return
-        name = "".join(c for c in name if c.isalnum() or c in "_-")
-        if not name:
-            return
-        self.current_script_name.set(name)
-        self.code_text.delete("1.0", "end")
-        self.code_text.insert("1.0", f"# {name}\n")
-        self.blocks.clear()
-        self._rebuild_block_widgets()
-
-    def _save_script(self):
-        name = self.current_script_name.get().strip()
-        if not name:
-            messagebox.showwarning("Save", "Give the script a name first (use New or type in the box).")
-            return
-        name = "".join(c for c in name if c.isalnum() or c in "_-")
-        path = os.path.join(SCRIPTS_DIR, name + ".py")
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(self.code_text.get("1.0", "end-1c"))
-            self.log(f"Saved script: {name}.py")
-            self._refresh_scripts()
-            self.current_script_name.set(name)
-        except Exception as e:
-            messagebox.showerror("Save failed", str(e))
-
-    def _load_selected_script(self, event=None):
-        name = self.current_script_name.get()
-        if not name:
-            return
-        path = os.path.join(SCRIPTS_DIR, name + ".py")
-        if not os.path.exists(path):
-            return
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                code = f.read()
-            self.code_text.delete("1.0", "end")
-            self.code_text.insert("1.0", code)
-            self.log(f"Loaded {name}.py")
-        except Exception as e:
-            messagebox.showerror("Load failed", str(e))
-
-    def _delete_script(self):
-        name = self.current_script_name.get().strip()
-        if not name:
-            return
-        if not messagebox.askyesno("Delete", f"Delete script '{name}'?"):
-            return
-        path = os.path.join(SCRIPTS_DIR, name + ".py")
-        try:
-            if os.path.exists(path):
-                os.remove(path)
-            self.log(f"Deleted {name}.py")
-            self.current_script_name.set("")
-            self._refresh_scripts()
-        except Exception as e:
-            messagebox.showerror("Delete failed", str(e))
-
-    # ----- interactive blocks -----
-    def _add_block(self, kind):
-        if kind == "move":
-            b = {"type": "move", "x": tk.StringVar(value="0.5"), "y": tk.StringVar(value="0.0"), "z": tk.StringVar(value="0")}
-        elif kind == "wait":
-            b = {"type": "wait", "t": tk.StringVar(value="1.0")}
-        elif kind == "arm":
-            b = {"type": "arm", "x": tk.StringVar(value="0"), "y": tk.StringVar(value="20")}
-        elif kind == "grip":
-            b = {"type": "grip", "action": tk.StringVar(value="open")}
-        else:
-            return
-        self.blocks.append(b)
-        self._rebuild_block_widgets()
-
-    def _remove_block(self, idx):
-        if 0 <= idx < len(self.blocks):
-            del self.blocks[idx]
-            self._rebuild_block_widgets()
-
-    def _clear_blocks(self):
-        self.blocks.clear()
-        self._rebuild_block_widgets()
-
-    def _rebuild_block_widgets(self):
-        for fr in self.block_frames:
-            fr.destroy()
-        self.block_frames.clear()
-        for i, b in enumerate(self.blocks):
-            fr = ttk.Frame(self.blocks_inner, padding=3, relief="groove", borderwidth=1)
-            fr.pack(fill="x", pady=2, padx=2)
-            self.block_frames.append(fr)
-            ttk.Label(fr, text=f"{i+1}.", width=3).pack(side="left")
-            if b["type"] == "move":
-                ttk.Label(fr, text="Move  x(m):").pack(side="left")
-                ttk.Entry(fr, textvariable=b["x"], width=6).pack(side="left", padx=2)
-                ttk.Label(fr, text=" y(m):").pack(side="left")
-                ttk.Entry(fr, textvariable=b["y"], width=6).pack(side="left", padx=2)
-                ttk.Label(fr, text=" z(°):").pack(side="left")
-                ttk.Entry(fr, textvariable=b["z"], width=6).pack(side="left", padx=2)
-            elif b["type"] == "wait":
-                ttk.Label(fr, text="Wait  seconds:").pack(side="left")
-                ttk.Entry(fr, textvariable=b["t"], width=6).pack(side="left", padx=2)
-            elif b["type"] == "arm":
-                ttk.Label(fr, text="Arm  x(mm):").pack(side="left")
-                ttk.Entry(fr, textvariable=b["x"], width=6).pack(side="left", padx=2)
-                ttk.Label(fr, text=" y(mm):").pack(side="left")
-                ttk.Entry(fr, textvariable=b["y"], width=6).pack(side="left", padx=2)
-            elif b["type"] == "grip":
-                ttk.Label(fr, text="Gripper:").pack(side="left")
-                ttk.Combobox(fr, textvariable=b["action"], values=["open", "close"], width=8, state="readonly").pack(side="left", padx=2)
-            ttk.Button(fr, text="✕", width=2, command=lambda idx=i: self._remove_block(idx)).pack(side="right")
-
-    def _blocks_to_python(self):
-        lines = ["# Generated from blocks\n# Distances in meters. x=forward(+)/back(-), y=right(+)/left(-), z=CCW(+)/CW(-) degrees"]
-        for b in self.blocks:
-            try:
-                if b["type"] == "move":
-                    x = float(b["x"].get() or 0)
-                    y = float(b["y"].get() or 0)
-                    z = float(b["z"].get() or 0)
-                    lines.append(f"move(x={x}, y={y}, z={z})")
-                elif b["type"] == "wait":
-                    t = float(b["t"].get() or 1)
-                    lines.append(f"wait({t})")
-                elif b["type"] == "arm":
-                    x = int(float(b["x"].get() or 0))
-                    y = int(float(b["y"].get() or 0))
-                    lines.append(f"arm(x={x}, y={y})")
-                elif b["type"] == "grip":
-                    act = b["action"].get()
-                    if act == "open":
-                        lines.append("gripper_open()")
-                    else:
-                        lines.append("gripper_close()")
-            except Exception:
-                continue
-        code = "\n".join(lines) + "\n"
-        self.code_text.delete("1.0", "end")
-        self.code_text.insert("1.0", code)
-        self.code_nb.select(0)  # switch to Python tab
-        self.log("Generated Python from blocks")
-
-    # ----- run / stop autonomous -----
-    def _run_autonomous(self):
-        if not self.connected or self.ep is None:
-            messagebox.showwarning("Not connected", "Connect to the RoboMaster first.")
-            return
-        if self.auto_running:
-            return
-        code = self.code_text.get("1.0", "end-1c")
-        if not code.strip():
-            messagebox.showwarning("Empty", "No code to run.")
-            return
-        self.auto_stop_event.clear()
-        self.auto_running = True
-        self.auto_status.set("Running")
-        self.btn_run.config(state="disabled")
-        self.btn_stop.config(state="normal")
-        self.auto_thread = threading.Thread(target=self._autonomous_worker, args=(code,), daemon=True)
-        self.auto_thread.start()
-        self.log("Autonomous started")
-
-    def _stop_autonomous(self):
-        if not self.auto_running:
-            return
-        self.auto_stop_event.set()
-        self.auto_status.set("Stopping...")
-        # also force a stop on the robot
-        ep = self.ep
-        if ep is not None:
-            try:
-                ep.chassis.drive_speed(x=0, y=0, z=0)
-            except Exception:
-                pass
-
-    def _autonomous_worker(self, code):
-        """Run user code in a restricted environment with robot helpers."""
-        ep = self.ep
-        stop = self.auto_stop_event
-
-        def check_stop():
-            if stop.is_set() or not self.auto_running:
-                raise SystemExit("stopped")
-
-        def move(x=0.0, y=0.0, z=0.0):
-            check_stop()
-            if ep is None:
-                return
-            # exact distance / angle
-            try:
-                ep.chassis.move(x=float(x), y=float(y), z=float(z), xy_speed=0.5, z_speed=45)
-            except Exception as e:
-                self.log(f"move error: {e}")
-
-        def drive(x=0.0, y=0.0, z=0.0, t=1.0):
-            check_stop()
-            if ep is None:
-                return
-            try:
-                ep.chassis.drive_speed(x=float(x), y=float(y), z=float(z))
-                end = time.time() + float(t)
-                while time.time() < end:
-                    check_stop()
-                    time.sleep(0.05)
-                ep.chassis.drive_speed(x=0, y=0, z=0)
-            except Exception as e:
-                self.log(f"drive error: {e}")
-
-        def arm(x=0, y=0):
-            check_stop()
-            if ep is None:
-                return
-            try:
-                ep.robotic_arm.move(x=int(x), y=int(y))
-            except Exception as e:
-                self.log(f"arm error: {e}")
-
-        def gripper_open(power=50):
-            check_stop()
-            if ep is None:
-                return
-            try:
-                ep.gripper.open(power=int(power))
-            except Exception:
-                pass
-
-        def gripper_close(power=50):
-            check_stop()
-            if ep is None:
-                return
-            try:
-                ep.gripper.close(power=int(power))
-            except Exception:
-                pass
-
-        def wait(seconds):
-            end = time.time() + float(seconds)
-            while time.time() < end:
-                check_stop()
-                time.sleep(0.05)
-
-        def log_print(*a, **k):
-            self.log(" ".join(str(x) for x in a))
-
-        env = {
-            "move": move, "drive": drive, "arm": arm,
-            "gripper_open": gripper_open, "gripper_close": gripper_close,
-            "wait": wait, "print": log_print,
-            "stop": lambda: stop.set(),
-        }
-        try:
-            exec(code, {"__builtins__": {}}, env)  # restricted builtins
-        except SystemExit:
-            self.log("Autonomous stopped by user")
-        except Exception as e:
-            self.log(f"Autonomous error: {e!r}")
-        finally:
-            # always stop the robot
-            try:
-                if ep is not None:
-                    ep.chassis.drive_speed(x=0, y=0, z=0)
-            except Exception:
-                pass
-            self.auto_running = False
-            self.ui_q.put(("auto_done", None))
-
-    def _on_auto_done(self):
-        self.auto_status.set("Idle")
-        self.btn_run.config(state="normal")
-        self.btn_stop.config(state="disabled")
-        self.auto_running = False
-
     # ------------------------------------------------------------- control --
     def _toggle_estop(self):
         self.estop = not self.estop
         if self.estop:
+            self._auto_stop()
             self.btn_estop.config(text="E-STOP: ON", bg="#c62828")
             with self.cmd_lock:
                 self.drive_target = (0.0, 0.0, 0.0)
                 self.arm_rate = (0.0, 0.0)
+                self.servo_pending = {}
             ep = self.ep
             if self.connected and ep is not None:
                 # Own thread, so the stop goes out even if the robot thread is waiting on a reply.
@@ -2111,14 +2658,6 @@ class App(tk.Tk):
         live = self.connected and self.ep is not None
         scale = self.cfg["slow_factor"] if self.slow else 1.0
 
-        # Autonomous trigger button (toggle run/stop)
-        trigger = self.auto_trigger_button.get()
-        if trigger and trigger in new and live:
-            if self.auto_running:
-                self._stop_autonomous()
-            else:
-                self._run_autonomous()
-
         if self.learning:
             cand = [b for b in sorted(new) if b in BINDABLE_BUTTONS]
             if cand:
@@ -2132,13 +2671,14 @@ class App(tk.Tk):
             self._toggle_estop()
         if "Y" in new:
             self.slow = not self.slow
-        if "X" in new and live and not self.estop:
+        auto = self.auto_running
+        if "X" in new and live and not self.estop and not auto:
             ep = self.ep
-            self.rq.put(lambda ep=ep: self._arm_recenter(ep))
+            self.aq.put(lambda ep=ep: self._do_action(ep, "Arm recenter", ep.robotic_arm.recenter, 4.0))
 
         # gripper
         want = None
-        if not self.estop:
+        if not self.estop and not auto:
             if "A" in pressed:
                 want = "open"
             elif "B" in pressed:
@@ -2154,25 +2694,26 @@ class App(tk.Tk):
                 self._submit("gripper", ep.gripper.pause)
         self.grip_state = want
 
-        # servos on PWM ports
-        for b in new:
-            self.servos.press(b)
-        for b in rel:
-            self.servos.release(b)
-        self.servos.tick(dt, pressed)
+        # servos (servo ports / PWM header)
+        if not self.estop and not auto:
+            for b in new:
+                self.servos.press(b)
+            for b in rel:
+                self.servos.release(b)
+            self.servos.tick(dt, pressed)
 
         # chassis
         vx = -deadzone(ax["LY"]) * self.cfg["max_speed"] * scale
         vy = deadzone(ax["LX"]) * self.cfg["max_speed"] * scale
         wz = deadzone(ax["RX"]) * self.cfg["max_rot"] * scale
-        if self.estop or self.auto_running:
+        if self.estop or auto:
             vx = vy = wz = 0.0
         self.cmd.update(vx=vx, vy=vy, wz=wz)
 
         # arm: wanted speed in mm/s (the robot thread turns it into safe small steps)
         rate_x = deadzone(ax["RT"] - ax["LT"], 0.1) * self.cfg["arm_speed"] * scale
         rate_y = -deadzone(ax["RY"]) * self.cfg["arm_speed"] * scale
-        if self.estop or self.auto_running:
+        if self.estop or auto:
             rate_x = rate_y = 0.0
         self.cmd.update(arm_dx=rate_x * 0.2, arm_dy=rate_y * 0.2)     # shown as mm per 0.2 s
 
@@ -2218,6 +2759,10 @@ class App(tk.Tk):
                 kind, payload = self.ui_q.get_nowait()
                 if kind == "log":
                     self._log_now(payload)
+                elif kind == "auto_out":
+                    self._auto_write(payload)
+                elif kind == "auto_done":
+                    self._auto_finished(payload)
                 elif kind == "connected":
                     self.connecting = False
                     self.connected = True
@@ -2231,8 +2776,6 @@ class App(tk.Tk):
                     self.connected = False
                     self.btn_connect.config(text="Connect", state="normal")
                     self.status_var.set("Connect failed")
-                elif kind == "auto_done":
-                    self._on_auto_done()
         except queue.Empty:
             pass
 
@@ -2283,13 +2826,16 @@ class App(tk.Tk):
         c = self.cmd
         sv["Drive command"].set(f"x {c['vx']:+.2f}  y {c['vy']:+.2f}  z {c['wz']:+.0f}")
         sv["Arm command"].set(f"dx {c['arm_dx']:+.1f}  dy {c['arm_dy']:+.1f} mm")
-        sv["Mode"].set("AUTO" if self.auto_running else ("E-STOP" if self.estop else ("SLOW" if self.slow else "NORMAL")))
+        lr = self.last_result
+        sv["Last arm / servo result"].set(f"{lr.get('arm', '-')} / {lr.get('servo', '-')}" if self.connected else "-")
+        sv["Mode"].set("E-STOP" if self.estop else ("SLOW" if self.slow else "NORMAL"))
         sv["Uptime"].set(f"{int(time.time() - self._connect_time)} s" if self.connected and self._connect_time else "-")
         sv["Controller"].set(self.input_name)
 
     # ---------------------------------------------------------------- close --
     def _on_close(self):
         self.save_config()
+        self.auto_stop.set()
         if self.ep is not None:
             ep = self.ep
             self.ep = None
